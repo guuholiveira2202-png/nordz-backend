@@ -14,8 +14,9 @@ npm start
 
 - Porta **3333** (mude com a variável `PORT`).
 - Teste rápido: `http://localhost:3333/api/saude`
-- Na primeira execução cria `data/db.json` semeado com os 20 produtos da
-  loja (com estoque), o cupom `BEMVINDO10` (10% OFF) e listas vazias.
+- Na primeira execução cria `data/db.json` semeado com as categorias,
+  **nenhum produto** (a loja nasce vazia; as roupas entram pelo ADM),
+  o cupom `BEMVINDO10` (10% OFF) e listas vazias.
 - Desenvolvimento com reinício automático: `npm run dev`.
 
 ## Chave do ADM
@@ -105,7 +106,7 @@ backend/
     server.js         rotas Express (públicas + ADM) e CORS
     regras.js         preços, frete, Pix, parcelas, cupons, estoque, validações
     db.js             banco em arquivo JSON (cria/semeia na 1ª execução)
-    produtosSeed.js   os 20 produtos iniciais com estoque
+    produtosSeed.js   categorias iniciais (sem produtos de exemplo)
   data/
     db.json           criado na 1ª execução (ignorado pelo git)
     db.example.json   exemplo do formato do banco
