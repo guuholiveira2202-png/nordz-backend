@@ -1,7 +1,8 @@
 // ============================================================
 // Banco de dados simples em arquivo JSON (data/db.json).
-// Na primeira execução, cria o arquivo já semeado com os
-// produtos da loja, o cupom BEMVINDO10 e listas vazias.
+// Na primeira execução, cria o arquivo já semeado com as
+// categorias, NENHUM produto (loja nasce vazia, roupas entram
+// pelo ADM), o cupom BEMVINDO10 e listas vazias.
 // Pra produção de verdade, troque por um banco (Postgres etc.).
 // ============================================================
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
