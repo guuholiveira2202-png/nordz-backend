@@ -1,0 +1,13 @@
+# Dependências (npm install recria)
+node_modules/
+
+# Banco com dados reais — a semente fica em src/produtosSeed.js
+# e o formato de exemplo em data/db.example.json
+data/db.json
+
+# Fotos enviadas pelo ADM
+uploads/*
+!uploads/.gitkeep
+
+.DS_Store
+.env
