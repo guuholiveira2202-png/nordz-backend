@@ -26,55 +26,7 @@
       "descricao": "Gorros, mochilas e óculos pra fechar o visual ártico."
     }
   ],
-  "produtos": [
-    {
-      "id": 1,
-      "nome": "Puffer Aurora Prateada",
-      "categoria": "jaquetas",
-      "preco": 549.9,
-      "precoAntigo": 749.9,
-      "avaliacao": 4.9,
-      "avaliacoes": 412,
-      "novo": true,
-      "tamanhos": [
-        "P",
-        "M",
-        "G",
-        "GG"
-      ],
-      "imagem": "https://images.unsplash.com/photo-1544923246-77307dd654cb?auto=format&fit=crop&w=900&q=80",
-      "descricao": "Puffer volumosa com enchimento térmico, capuz removível e acabamento prateado fosco. A peça principal da Coleção Ártica 01.",
-      "estoque": {
-        "P": 8,
-        "M": 12,
-        "G": 10,
-        "GG": 6
-      }
-    },
-    {
-      "id": 2,
-      "nome": "Puffer Stealth Preta",
-      "categoria": "jaquetas",
-      "preco": 499.9,
-      "precoAntigo": 649.9,
-      "avaliacao": 4.8,
-      "avaliacoes": 364,
-      "tamanhos": [
-        "P",
-        "M",
-        "G",
-        "GG"
-      ],
-      "imagem": "https://images.unsplash.com/photo-1551028719-00167b16eac5?auto=format&fit=crop&w=900&q=80",
-      "descricao": "Preta, pesada e impermeável. Zíperes selados, bolsos internos e gola alta contra o vento.",
-      "estoque": {
-        "P": 8,
-        "M": 12,
-        "G": 10,
-        "GG": 6
-      }
-    }
-  ],
+  "produtos": [],
   "cupons": [
     {
       "codigo": "BEMVINDO10",
@@ -87,5 +39,5 @@
   ],
   "pedidos": [],
   "newsletter": [],
-  "_comentario": "Exemplo do formato. O db.json de verdade e criado sozinho na primeira execucao, com os 20 produtos."
+  "_comentario": "Exemplo do formato do banco. A loja nasce sem produtos; as roupas sao cadastradas pelo ADM e gravadas em data/db.json."
 }
