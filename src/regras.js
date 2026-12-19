@@ -16,7 +16,14 @@ export const OPCOES_FRETE = [
   { id: "retirada", nome: "Retirar na loja", prazo: "Pronto em 1 dia útil", diasMin: 1, diasMax: 1, valor: 0 },
 ];
 
-export const STATUS_PEDIDO = ["recebido", "pago", "enviado", "entregue", "cancelado"];
+// Fluxo do pedido (rastreio). Os 5 status originais continuam
+// válidos — "preparando" e "saiu_para_entrega" entraram no meio,
+// então pedido antigo (recebido/pago/enviado/entregue/cancelado)
+// segue compatível.
+export const STATUS_PEDIDO = [
+  "recebido", "pago", "preparando", "enviado",
+  "saiu_para_entrega", "entregue", "cancelado",
+];
 const UFS = ["AC","AL","AP","AM","BA","CE","DF","ES","GO","MA","MT","MS","MG","PA","PB","PR","PE","PI","RJ","RN","RS","RO","RR","SC","SP","SE","TO"];
 
 const arredondar = (valor) => Math.round(valor * 100) / 100;
@@ -43,6 +50,14 @@ export const dataISOValida = (v) => {
   const [ano, mes, dia] = v.split("-").map(Number);
   const data = new Date(Date.UTC(ano, mes - 1, dia));
   return data.getUTCFullYear() === ano && data.getUTCMonth() === mes - 1 && data.getUTCDate() === dia;
+};
+
+// Data/hora ISO de verdade (AAAA-MM-DD ou ISO completo com hora):
+// rejeita "lixo", "2027-02-30" e texto solto tipo "19/12/2026".
+export const dataHoraISOValida = (v) => {
+  if (typeof v !== "string") return false;
+  const m = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(v.trim());
+  return Boolean(m) && dataISOValida(m[1]) && Number.isFinite(Date.parse(v.trim()));
 };
 
 // Datas: soma dias úteis (pula sábado e domingo)
@@ -281,10 +296,18 @@ export const montarPedido = (banco, corpo) => {
   }
 
   const numero = `NORDZ-${Math.floor(100000 + Math.random() * 900000)}`;
+  const agora = new Date();
+  const criadoEm = agora.toISOString();
+  // Previsão = último dia do prazo (diasMax úteis a partir da compra);
+  // o texto prazoEntrega usa a MESMA data, pra não divergirem.
+  const previsao = somarDiasUteis(opcaoFrete.diasMax, agora);
   const pedido = {
     numero,
     status: "recebido",
-    criadoEm: new Date().toISOString(),
+    criadoEm,
+    atualizadoEm: criadoEm,
+    historicoStatus: [{ status: "recebido", em: criadoEm }],
+    codigoRastreio: null,
     itens: itensDetalhados,
     cupomAplicado: cupom?.codigo ?? null,
     dados: {
@@ -321,7 +344,8 @@ export const montarPedido = (banco, corpo) => {
     codigoPix: pagamento.tipo === "pix" ? codigoPixSimulado(numero, total) : null,
     codigoBoleto: pagamento.tipo === "boleto" ? codigoBoletoSimulado(numero) : null,
     vencimentoBoleto: pagamento.tipo === "boleto" ? formatarData(somarDiasUteis(2)) : null,
-    prazoEntrega: `${opcaoFrete.nome} · ${opcaoFrete.prazo} (até ${formatarData(somarDiasUteis(opcaoFrete.diasMax))})`,
+    prazoEntrega: `${opcaoFrete.nome} · ${opcaoFrete.prazo} (até ${formatarData(previsao)})`,
+    previsaoEntrega: previsao.toISOString(),
     estoqueBaixado: true,
   };
   return { pedido };
@@ -337,6 +361,154 @@ export const movimentarEstoque = (banco, pedido, direcao) => {
     produto.estoque[item.tamanho] =
       Math.max(0, (produto.estoque[item.tamanho] ?? 0) + direcao * item.quantidade);
   }
+};
+
+// ---------- Rastreio de entrega ----------
+// Etapas da linha do tempo do cliente. Retirada na loja tem fluxo
+// mais curto: "enviado" vira "Pronto para retirar" (e um eventual
+// "saiu_para_entrega" conta como essa etapa) e "entregue" vira
+// "Retirado". Cancelado não é etapa do fluxo: entra no fim, depois
+// das etapas até onde o pedido chegou.
+const ETAPAS_ENTREGA = [
+  { status: "recebido", titulo: "Pedido recebido", descricao: "Recebemos seu pedido e ele já está na nossa fila." },
+  { status: "pago", titulo: "Pagamento confirmado", descricao: "Pagamento aprovado. Agora é com a gente." },
+  { status: "preparando", titulo: "Preparando seu pedido", descricao: "Estamos separando e embalando suas peças." },
+  { status: "enviado", titulo: "Enviado", descricao: "Seu pedido saiu da loja e está a caminho." },
+  { status: "saiu_para_entrega", titulo: "Saiu para entrega", descricao: "O entregador está a caminho do seu endereço." },
+  { status: "entregue", titulo: "Entregue", descricao: "Pedido entregue. Obrigado pela compra!" },
+];
+const ETAPAS_RETIRADA = ETAPAS_ENTREGA
+  .filter((e) => e.status !== "saiu_para_entrega")
+  .map((e) => {
+    if (e.status === "enviado") {
+      return { ...e, titulo: "Pronto para retirar", descricao: "Seu pedido está pronto. É só retirar na loja." };
+    }
+    if (e.status === "entregue") {
+      return { ...e, titulo: "Retirado", descricao: "Pedido retirado na loja. Obrigado pela compra!" };
+    }
+    return e;
+  });
+const ETAPA_CANCELADO = {
+  status: "cancelado",
+  titulo: "Pedido cancelado",
+  descricao: "Este pedido foi cancelado.",
+};
+
+// Histórico saneado: só entradas { status conhecido, em ISO válido }
+export const historicoValido = (pedido) =>
+  (Array.isArray(pedido?.historicoStatus) ? pedido.historicoStatus : [])
+    .filter((h) => ehObjeto(h) && STATUS_PEDIDO.includes(h.status) && dataHoraISOValida(h.em))
+    .map((h) => ({ status: h.status, em: h.em }));
+
+const textoOuNull = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const dataOuNull = (v) => (dataHoraISOValida(v) ? v.trim() : null);
+
+// Monta a resposta pública do rastreio (sem dados pessoais: nada de
+// nome, e-mail, telefone, CPF ou endereço — só cidade/UF da entrega).
+// Defensivo com pedido antigo sem historicoStatus/codigoRastreio/
+// previsaoEntrega: etapa concluída sem registro vai com em=null e a
+// etapa "recebido" cai pra criadoEm.
+export const montarRastreio = (pedido) => {
+  const status = STATUS_PEDIDO.includes(pedido?.status) ? pedido.status : "recebido";
+  const criadoEm = dataOuNull(pedido?.criadoEm);
+  const atualizadoEm = dataOuNull(pedido?.atualizadoEm) ?? criadoEm;
+  const entregaBruta = ehObjeto(pedido?.entrega) ? pedido.entrega : {};
+  const retirada = entregaBruta.freteId === "retirada";
+  const sequencia = retirada ? ETAPAS_RETIRADA : ETAPAS_ENTREGA;
+  // Na retirada, "saiu_para_entrega" é a etapa "enviado" (pronto)
+  const etapaDe = (s) => (retirada && s === "saiu_para_entrega" ? "enviado" : s);
+
+  const historico = historicoValido(pedido);
+  // Pedido antigo sem registro de "recebido": a criação é o registro
+  if (criadoEm && !historico.some((h) => h.status === "recebido")) {
+    historico.unshift({ status: "recebido", em: criadoEm });
+  }
+  // Data de cada etapa = última ocorrência dela no histórico
+  const emPorEtapa = new Map();
+  for (const h of historico) emPorEtapa.set(etapaDe(h.status), h.em);
+  const emDaEtapa = (s) => emPorEtapa.get(s) ?? (s === "recebido" ? criadoEm : null);
+
+  let etapas;
+  let statusRotulo;
+  if (status === "cancelado") {
+    // Só até onde chegou (pelo histórico; no mínimo "recebido")
+    let maiorIndice = 0;
+    for (const h of historico) {
+      const indice = sequencia.findIndex((e) => e.status === etapaDe(h.status));
+      if (indice > maiorIndice) maiorIndice = indice;
+    }
+    etapas = sequencia.slice(0, maiorIndice + 1).map((e) => ({
+      ...e, em: emDaEtapa(e.status), estado: "concluida",
+    }));
+    etapas.push({ ...ETAPA_CANCELADO, em: emPorEtapa.get("cancelado") ?? null, estado: "atual" });
+    statusRotulo = "Cancelado";
+  } else {
+    const indiceAtual = sequencia.findIndex((e) => e.status === etapaDe(status));
+    etapas = sequencia.map((e, i) => ({
+      ...e,
+      em: emDaEtapa(e.status),
+      estado: i < indiceAtual ? "concluida" : i === indiceAtual ? "atual" : "pendente",
+    }));
+    statusRotulo = sequencia[indiceAtual].titulo;
+  }
+
+  const opcaoFrete = OPCOES_FRETE.find((o) => o.id === entregaBruta.freteId);
+  return {
+    numero: pedido.numero,
+    status,
+    statusRotulo,
+    criadoEm,
+    atualizadoEm,
+    etapas,
+    historico,
+    itens: (Array.isArray(pedido.itens) ? pedido.itens : []).filter(ehObjeto).map((i) => ({
+      nome: textoOuNull(i.nome) ?? "Produto",
+      tamanho: textoOuNull(i.tamanho),
+      quantidade: Number.isInteger(i.quantidade) && i.quantidade > 0 ? i.quantidade : 1,
+      imagem: textoOuNull(i.imagem),
+    })),
+    total: typeof pedido.total === "number" && Number.isFinite(pedido.total) ? pedido.total : null,
+    pagamento: {
+      tipo: textoOuNull(pedido.pagamento?.tipo),
+      parcelas: Number.isInteger(pedido.pagamento?.parcelas) && pedido.pagamento.parcelas > 0
+        ? pedido.pagamento.parcelas : 1,
+    },
+    entrega: {
+      freteId: textoOuNull(entregaBruta.freteId),
+      nome: opcaoFrete?.nome ?? null,
+      prazo: opcaoFrete?.prazo ?? null,
+      cidade: textoOuNull(entregaBruta.cidade),
+      uf: textoOuNull(entregaBruta.uf)?.toUpperCase() ?? null,
+    },
+    prazoEntrega: textoOuNull(pedido.prazoEntrega),
+    previsaoEntrega: dataOuNull(pedido.previsaoEntrega),
+    codigoRastreio: textoOuNull(pedido.codigoRastreio),
+  };
+};
+
+// Prova de identidade do rastreio: e-mail da compra (sem diferenciar
+// maiúsculas) OU telefone da compra (só dígitos, com ou sem o 55).
+export const contatoConfere = (pedido, contato) => {
+  if (typeof contato !== "string") return false;
+  const informado = contato.trim();
+  if (!informado || informado.length > 254) return false;
+  const dados = ehObjeto(pedido?.dados) ? pedido.dados : {};
+  if (informado.includes("@")) {
+    return typeof dados.email === "string" && dados.email.trim() !== ""
+      && informado.toLowerCase() === dados.email.trim().toLowerCase();
+  }
+  // Telefone: tira o 55 do país só quando sobra DDD+número (10/11
+  // dígitos) — DDD 55 de verdade não é confundido com código do país.
+  const normalizarFone = (v) => {
+    const digitos = soDigitos(v ?? "");
+    return (digitos.length === 12 || digitos.length === 13) && digitos.startsWith("55")
+      ? digitos.slice(2)
+      : digitos;
+  };
+  const foneInformado = normalizarFone(informado);
+  const foneCompra = normalizarFone(dados.telefone);
+  return (foneInformado.length === 10 || foneInformado.length === 11)
+    && foneCompra !== "" && foneInformado === foneCompra;
 };
 
 // Códigos simulados de Pix/boleto (não pagam nada de verdade)

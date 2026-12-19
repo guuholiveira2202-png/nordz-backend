@@ -7,7 +7,8 @@
 //   GET  /api/produtos/:id          um produto
 //   POST /api/cupons/validar        valida cupom { codigo, subtotal }
 //   POST /api/pedidos               cria pedido (recalcula tudo)
-//   GET  /api/pedidos/:numero       consulta status do pedido
+//   POST /api/pedidos/rastreio      rastreio { numero, contato } (e-mail/telefone da compra)
+//   GET  /api/pedidos/:numero       só ADM (sem chave: 404 genérico, não vaza resumo)
 //   POST /api/newsletter            salva e-mail { email }
 //
 // Rotas do ADM (header x-admin-key, ver README):
@@ -15,7 +16,7 @@
 //   PUT/PATCH /api/produtos/:id     editar produto/estoque
 //   DELETE /api/produtos/:id        excluir produto
 //   GET    /api/pedidos             lista completa de pedidos
-//   PATCH  /api/pedidos/:numero/status   mudar status
+//   PATCH  /api/pedidos/:numero/status   mudar status { status, codigoRastreio? }
 //   GET/POST /api/cupons            listar/criar cupons
 //   PATCH  /api/cupons/:codigo      ativar/desativar/editar
 //   DELETE /api/cupons/:codigo      excluir cupom
@@ -31,9 +32,11 @@ import express from "express";
 import { PASTA_UPLOADS, carregarBanco, salvarBanco } from "./db.js";
 import {
   STATUS_PEDIDO,
+  contatoConfere,
   ehObjeto,
   emailValido,
   montarPedido,
+  montarRastreio,
   movimentarEstoque,
   normalizarProduto,
   slugCategoria,
@@ -44,6 +47,10 @@ import {
 
 const app = express();
 app.disable("x-powered-by");
+// Atrás do proxy da hospedagem (Render), req.ip precisa ser o IP do
+// cliente (X-Forwarded-For), senão o limite do rastreio viraria um
+// balde único pra todo mundo.
+app.set("trust proxy", 1);
 const PORTA = Number(process.env.PORT) || 3333;
 // Chave do ADM: troque em produção com a variável ADMIN_KEY.
 // O padrão abaixo é só pra desenvolvimento local (ver README).
@@ -287,28 +294,85 @@ app.get("/api/pedidos", exigirAdmin, (_req, res) => {
   res.json([...banco.pedidos].reverse()); // mais recentes primeiro
 });
 
+// Busca tolerante a caixa/espaço (" nordz-123456 " acha o pedido)
+const buscarPedido = (numero) => {
+  if (typeof numero !== "string") return undefined;
+  const alvo = numero.trim().toUpperCase();
+  if (!alvo || alvo.length > 50) return undefined;
+  return banco.pedidos.find((p) => p.numero.toUpperCase() === alvo);
+};
+
+// Rastreio público: exige o número + o e-mail ou telefone da compra.
+// Número inexistente, contato errado e entrada inválida devolvem o
+// MESMO 404 genérico — não dá pra descobrir se o pedido existe nem
+// pescar dados de compra alheia só com o número.
+const ERRO_RASTREIO =
+  "Pedido não encontrado. Confira o número do pedido e o e-mail ou telefone da compra.";
+
+// Limite simples anti-varredura: 30 tentativas que FALHARAM em
+// 10 minutos por IP -> 429 (acerto não conta; uso normal não bate).
+const LIMITE_FALHAS_RASTREIO = 30;
+const JANELA_RASTREIO_MS = 10 * 60 * 1000;
+const falhasRastreio = new Map(); // ip -> [timestamps das falhas]
+const falhasRecentes = (ip, agora) => {
+  const recentes = (falhasRastreio.get(ip) ?? []).filter((t) => agora - t < JANELA_RASTREIO_MS);
+  if (recentes.length) falhasRastreio.set(ip, recentes);
+  else falhasRastreio.delete(ip);
+  return recentes;
+};
+
+app.post("/api/pedidos/rastreio", (req, res) => {
+  const ip = req.ip ?? "desconhecido";
+  const agora = Date.now();
+  if (falhasRastreio.size > 10000) { // não deixa o mapa crescer sem fim
+    for (const chave of falhasRastreio.keys()) falhasRecentes(chave, agora);
+  }
+  if (falhasRecentes(ip, agora).length >= LIMITE_FALHAS_RASTREIO) {
+    res.setHeader("Retry-After", String(Math.ceil(JANELA_RASTREIO_MS / 1000)));
+    return erro(res, 429, "Muitas tentativas de rastreio. Aguarde alguns minutos e tente de novo.");
+  }
+  const corpo = ehObjeto(req.body) ? req.body : {};
+  const pedido = buscarPedido(corpo.numero);
+  if (!pedido || !contatoConfere(pedido, corpo.contato)) {
+    falhasRastreio.set(ip, [...falhasRecentes(ip, agora), agora]);
+    return erro(res, 404, ERRO_RASTREIO);
+  }
+  return res.json(montarRastreio(pedido));
+});
+
 app.get("/api/pedidos/:numero", (req, res) => {
-  const pedido = banco.pedidos.find((p) => p.numero === req.params.numero);
+  // Sem a chave do ADM não vaza nem resumo: mesmo 404 genérico do
+  // rastreio, exista o pedido ou não. Cliente usa POST /rastreio
+  // provando o contato da compra; ADM (x-admin-key) vê tudo.
+  if (!ehAdmin(req)) return erro(res, 404, ERRO_RASTREIO);
+  const pedido = buscarPedido(req.params.numero);
   if (!pedido) return erro(res, 404, "Pedido não encontrado.");
-  if (ehAdmin(req)) return res.json(pedido); // ADM vê tudo
-  // Consulta pública: só status/resumo, sem dados pessoais
-  return res.json({
-    numero: pedido.numero,
-    status: pedido.status,
-    criadoEm: pedido.criadoEm,
-    itens: (pedido.itens ?? []).map(({ nome, tamanho, quantidade }) => ({ nome, tamanho, quantidade })),
-    pagamento: { tipo: pedido.pagamento?.tipo ?? null, parcelas: pedido.pagamento?.parcelas ?? 1 },
-    total: pedido.total,
-    prazoEntrega: pedido.prazoEntrega,
-  });
+  return res.json(pedido);
 });
 
 app.patch("/api/pedidos/:numero/status", exigirAdmin, (req, res) => {
-  const pedido = banco.pedidos.find((p) => p.numero === req.params.numero);
+  const pedido = buscarPedido(req.params.numero);
   if (!pedido) return erro(res, 404, "Pedido não encontrado.");
-  const novoStatus = String(req.body?.status ?? "");
+  const corpo = ehObjeto(req.body) ? req.body : {};
+  const novoStatus = String(corpo.status ?? "");
   if (!STATUS_PEDIDO.includes(novoStatus)) {
     return erro(res, 400, `Status inválido. Use: ${STATUS_PEDIDO.join(", ")}.`);
+  }
+  // Código de rastreio (opcional): string de até 60 chars; "" ou
+  // null limpa; tipo errado é 400. Valida ANTES de mexer em estoque/
+  // status — pedido inválido não muda nada.
+  const temCodigo = corpo.codigoRastreio !== undefined;
+  let novoCodigo = pedido.codigoRastreio ?? null;
+  if (temCodigo) {
+    if (corpo.codigoRastreio !== null && typeof corpo.codigoRastreio !== "string") {
+      return erro(res, 400, "Código de rastreio precisa ser texto (ou vazio pra limpar).");
+    }
+    novoCodigo = typeof corpo.codigoRastreio === "string" && corpo.codigoRastreio.trim()
+      ? corpo.codigoRastreio.trim()
+      : null;
+    if (novoCodigo && novoCodigo.length > 60) {
+      return erro(res, 400, "Código de rastreio precisa ter até 60 caracteres.");
+    }
   }
   const eraCancelado = pedido.status === "cancelado";
   if (novoStatus === "cancelado" && !eraCancelado && pedido.estoqueBaixado) {
@@ -334,7 +398,24 @@ app.patch("/api/pedidos/:numero/status", exigirAdmin, (req, res) => {
     movimentarEstoque(banco, pedido, -1);
     pedido.estoqueBaixado = true;
   }
-  pedido.status = novoStatus;
+  // Histórico do rastreio: só mudança de status entra (mesmo status
+  // só atualizando o código não duplica). Pedido antigo sem histórico
+  // ganha o "recebido" da criação antes da nova entrada.
+  const mudouStatus = novoStatus !== pedido.status;
+  const mudouCodigo = temCodigo && novoCodigo !== (pedido.codigoRastreio ?? null);
+  if (mudouStatus || mudouCodigo) {
+    const agora = new Date().toISOString();
+    if (mudouStatus) {
+      if (!Array.isArray(pedido.historicoStatus)) pedido.historicoStatus = [];
+      if (pedido.historicoStatus.length === 0 && pedido.criadoEm) {
+        pedido.historicoStatus.push({ status: "recebido", em: pedido.criadoEm });
+      }
+      pedido.historicoStatus.push({ status: novoStatus, em: agora });
+      pedido.status = novoStatus;
+    }
+    if (temCodigo) pedido.codigoRastreio = novoCodigo;
+    pedido.atualizadoEm = agora;
+  }
   salvarBanco();
   return res.json(pedido);
 });

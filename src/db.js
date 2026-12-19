@@ -1,15 +1,16 @@
 // ============================================================
 // Banco de dados simples em arquivo JSON (data/db.json).
 // Na primeira execução, cria o arquivo já semeado com as
-// categorias, o cupom BEMVINDO10 e listas vazias (sem
-// produtos). Novas roupas entram pelo ADM.
+// categorias, a Jaqueta Puffer Preta (produto real mantido
+// pelo Gustavo; sobrevive ao restart do Render grátis),
+// o cupom BEMVINDO10 e listas vazias. Novas roupas entram pelo ADM.
 // Pra produção de verdade, troque por um banco (Postgres etc.).
 // ============================================================
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CATEGORIAS_SEED, PRODUTOS_SEED } from "./produtosSeed.js";
-import { ehObjeto, slugCategoria } from "./regras.js";
+import { STATUS_PEDIDO, dataHoraISOValida, ehObjeto, slugCategoria } from "./regras.js";
 
 const pastaBackend = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const PASTA_UPLOADS = join(pastaBackend, "uploads");
@@ -68,6 +69,30 @@ const sanearProduto = (p) => {
   };
 };
 
+// Pedido antigo (antes do rastreio) não tem historicoStatus,
+// codigoRastreio nem previsaoEntrega — ganha os campos saneados e
+// continua rastreável (a linha do tempo se monta pelo status atual
+// + criadoEm). Status desconhecido volta pra "recebido".
+const sanearPedido = (p) => ({
+  ...p,
+  status: STATUS_PEDIDO.includes(p.status) ? p.status : "recebido",
+  criadoEm: dataHoraISOValida(p.criadoEm) ? p.criadoEm.trim() : null,
+  atualizadoEm: dataHoraISOValida(p.atualizadoEm) ? p.atualizadoEm.trim() : null,
+  historicoStatus: Array.isArray(p.historicoStatus)
+    ? p.historicoStatus
+        .filter((h) => ehObjeto(h) && STATUS_PEDIDO.includes(h.status) && dataHoraISOValida(h.em))
+        .map((h) => ({ status: h.status, em: h.em.trim() }))
+    : [],
+  codigoRastreio: typeof p.codigoRastreio === "string" && p.codigoRastreio.trim()
+    ? p.codigoRastreio.trim()
+    : null,
+  previsaoEntrega: dataHoraISOValida(p.previsaoEntrega) ? p.previsaoEntrega.trim() : null,
+  itens: Array.isArray(p.itens) ? p.itens.filter(ehObjeto) : [],
+  pagamento: ehObjeto(p.pagamento) ? p.pagamento : { tipo: null, parcelas: 1 },
+  dados: ehObjeto(p.dados) ? p.dados : {},
+  entrega: ehObjeto(p.entrega) ? p.entrega : {},
+});
+
 const sanearBanco = (bruto) => {
   const inicial = bancoInicial();
   if (!ehObjeto(bruto)) return inicial;
@@ -84,13 +109,7 @@ const sanearBanco = (bruto) => {
     pedidos: Array.isArray(bruto.pedidos)
       ? bruto.pedidos
           .filter((p) => ehObjeto(p) && typeof p.numero === "string" && p.numero)
-          .map((p) => ({
-            ...p,
-            itens: Array.isArray(p.itens) ? p.itens.filter(ehObjeto) : [],
-            pagamento: ehObjeto(p.pagamento) ? p.pagamento : { tipo: null, parcelas: 1 },
-            dados: ehObjeto(p.dados) ? p.dados : {},
-            entrega: ehObjeto(p.entrega) ? p.entrega : {},
-          }))
+          .map(sanearPedido)
       : [],
     newsletter: Array.isArray(bruto.newsletter)
       ? bruto.newsletter.filter((n) => ehObjeto(n) && typeof n.email === "string")
