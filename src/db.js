@@ -15,8 +15,10 @@ import {
   dataHoraISOValida,
   ehObjeto,
   emailValido,
+  fotoProdutoValida,
   hashSenhaValido,
   normalizarEmail,
+  sanearImagens,
   slugCategoria,
 } from "./regras.js";
 
@@ -65,6 +67,12 @@ const sanearProduto = (p) => {
     }
   }
   for (const t of tamanhos) if (!(t in estoque)) estoque[t] = 0;
+  // Fotos: saneia a galeria (só foto válida, sem duplicar, máx. 8) e
+  // sincroniza `imagem` com a capa. Produto legado só com `imagem`
+  // vira imagens=[imagem]; foto em formato inválido não fica.
+  const imagens = Array.isArray(p.imagens)
+    ? sanearImagens(p.imagens)
+    : (fotoProdutoValida(p.imagem) ? [p.imagem.trim()] : []);
   return {
     ...p,
     nome: typeof p.nome === "string" && p.nome.trim() ? p.nome : "Produto",
@@ -73,7 +81,8 @@ const sanearProduto = (p) => {
     descricao: typeof p.descricao === "string" ? p.descricao : "",
     tamanhos,
     estoque,
-    imagem: typeof p.imagem === "string" ? p.imagem : "",
+    imagens,
+    imagem: imagens[0] ?? "",
     avaliacao: typeof p.avaliacao === "number" && Number.isFinite(p.avaliacao)
       ? Math.min(5, Math.max(0, p.avaliacao)) : 5,
     avaliacoes: Number.isInteger(p.avaliacoes) && p.avaliacoes >= 0 ? p.avaliacoes : 0,

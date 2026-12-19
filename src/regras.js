@@ -525,6 +525,40 @@ export const codigoBoletoSimulado = (numero) => {
   return `34191.79001 01043.510047 91020.150008 1 ${base}0000000000`;
 };
 
+// ---------- Fotos do produto ----------
+// Produto tem `imagens` (galeria, máx. 8; a primeira é a capa) e
+// `imagem` sincronizada com a capa (imagens[0] ou "") — sacola,
+// pedido e busca continuam usando `imagem` sem saber da galeria.
+// Produto antigo só com `imagem` vira imagens=[imagem].
+export const MAX_FOTOS = 8;
+
+// Uma foto válida: URL http/https ou upload do ADM (/uploads/...),
+// sem ".." e com até 2048 caracteres (mesma regra de sempre).
+export const fotoProdutoValida = (valor) =>
+  typeof valor === "string" && valor.length <= 2048
+  && /^(https?:\/\/[^\s"'<>]+|\/uploads\/[A-Za-z0-9][A-Za-z0-9._-]*)$/.test(valor.trim())
+  && !valor.includes("..");
+
+// Lista de fotos saneada: só fotos válidas (aparadas), sem duplicar,
+// no máximo MAX_FOTOS, na ordem recebida (a primeira é a capa).
+export const sanearImagens = (lista) => {
+  const imagens = [];
+  for (const item of Array.isArray(lista) ? lista : []) {
+    if (!fotoProdutoValida(item)) continue;
+    const foto = item.trim();
+    if (!imagens.includes(foto)) imagens.push(foto);
+    if (imagens.length >= MAX_FOTOS) break;
+  }
+  return imagens;
+};
+
+// Galeria de um produto guardado: `imagens` quando existe; senão o
+// legado só com `imagem` vira galeria de uma foto.
+const imagensGuardadas = (produto) =>
+  Array.isArray(produto?.imagens)
+    ? sanearImagens(produto.imagens)
+    : sanearImagens([produto?.imagem]);
+
 // ---------- Validação de produto (ADM) ----------
 // parcial=true (editar): campo ausente/null = "não mexe"; mas campo
 // presente precisa ser válido — "" em nome/preço/categoria é erro,
@@ -569,11 +603,20 @@ export const validarProduto = (corpo, { parcial = false, existente = {} } = {}) 
     }
   }
   if (tem("imagem") && corpo.imagem !== "") {
-    const imagem = corpo.imagem;
-    if (typeof imagem !== "string" || imagem.length > 2048
-        || !/^(https?:\/\/[^\s"'<>]+|\/uploads\/[A-Za-z0-9][A-Za-z0-9._-]*)$/.test(imagem.trim())
-        || imagem.includes("..")) {
+    if (!fotoProdutoValida(corpo.imagem)) {
       erros.push("Imagem precisa ser uma URL (http/https) ou upload do ADM.");
+    }
+  }
+  // Galeria: array de até MAX_FOTOS fotos válidas (vazia pode —
+  // produto sem foto). Item inválido ou foto demais é erro, não
+  // descarte calado: o ADM precisa saber que não salvou como mandou.
+  if (tem("imagens")) {
+    if (!Array.isArray(corpo.imagens)) {
+      erros.push("Fotos (imagens) precisam ser uma lista de URLs/uploads.");
+    } else if (corpo.imagens.length > MAX_FOTOS) {
+      erros.push(`Produto pode ter no máximo ${MAX_FOTOS} fotos.`);
+    } else if (corpo.imagens.some((foto) => !fotoProdutoValida(foto))) {
+      erros.push("Cada foto precisa ser uma URL (http/https) ou upload do ADM.");
     }
   }
   if (tem("descricao") && (typeof corpo.descricao !== "string" || corpo.descricao.length > 2000)) {
@@ -623,6 +666,30 @@ export const normalizarProduto = (corpo, existente = {}) => {
   for (const t of Object.keys(estoque)) {
     if (!tamanhos.includes(t) && estoque[t] === 0) delete estoque[t];
   }
+  // Fotos: `imagens` do corpo manda (inclusive vazia = sem foto);
+  // senão `imagem` do corpo vira a capa mantendo o resto da galeria
+  // guardada (cliente antigo que só conhece `imagem` não apaga as
+  // outras fotos; "" limpa tudo); senão fica a galeria guardada
+  // (legado só com `imagem` vira [imagem]). Sem duplicar, capa
+  // primeiro, e `imagem` sai sincronizada com a capa.
+  let imagens;
+  if (Array.isArray(corpo.imagens)) {
+    imagens = sanearImagens(corpo.imagens);
+    // `imagem` junto da galeria é a capa pedida: vai pra frente
+    // (ou entra na frente, se ainda não estava na lista).
+    if (fotoProdutoValida(corpo.imagem)) {
+      const capa = corpo.imagem.trim();
+      imagens = [capa, ...imagens.filter((foto) => foto !== capa)].slice(0, MAX_FOTOS);
+    }
+  } else if (corpo.imagem !== undefined && corpo.imagem !== null) {
+    imagens = fotoProdutoValida(corpo.imagem)
+      ? [corpo.imagem.trim(),
+         ...imagensGuardadas(existente).filter((foto) => foto !== corpo.imagem.trim())]
+          .slice(0, MAX_FOTOS)
+      : [];
+  } else {
+    imagens = imagensGuardadas(existente);
+  }
   return {
     ...existente,
     nome: String(corpo.nome ?? existente.nome ?? "").trim(),
@@ -636,7 +703,8 @@ export const normalizarProduto = (corpo, existente = {}) => {
     descricao: String(corpo.descricao ?? existente.descricao ?? "").trim(),
     tamanhos,
     estoque,
-    imagem: String(corpo.imagem ?? existente.imagem ?? "").trim(),
+    imagens,
+    imagem: imagens[0] ?? "",
     avaliacao: numeroFinito(corpo.avaliacao)
       ? Math.min(5, Math.max(0, corpo.avaliacao))
       : (existente.avaliacao ?? 5),
