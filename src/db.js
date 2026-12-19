@@ -1,9 +1,13 @@
 // ============================================================
 // Banco de dados simples em arquivo JSON (data/db.json).
 // Na primeira execução, cria o arquivo já semeado com as
-// categorias, a Jaqueta Puffer Preta (produto real mantido
-// pelo Gustavo; sobrevive ao restart do Render grátis),
-// o cupom BEMVINDO10 e listas vazias. Novas roupas entram pelo ADM.
+// categorias, os 10 produtos da semente (sobrevivem ao restart
+// do Render grátis), o cupom BEMVINDO10 e listas vazias.
+// Novas roupas entram pelo ADM.
+// Banco antigo (de antes da semente de 10 produtos, sem o marcador
+// seedVersao) recebe as peças faltantes da semente UMA vez, na
+// inicialização; com seedVersao gravado, produto apagado no ADM
+// nunca ressuscita — quem manda é o ADM.
 // Pra produção de verdade, troque por um banco (Postgres etc.).
 // ============================================================
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -11,6 +15,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CATEGORIAS_SEED, PRODUTOS_SEED } from "./produtosSeed.js";
 import {
+  MAX_FAVORITOS,
   STATUS_PEDIDO,
   dataHoraISOValida,
   ehObjeto,
@@ -24,7 +29,16 @@ import {
 
 const pastaBackend = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const PASTA_UPLOADS = join(pastaBackend, "uploads");
-const CAMINHO_DB = join(pastaBackend, "data", "db.json");
+// NORDZ_DB_PATH permite rodar com banco temporário (testes) sem
+// tocar no data/db.json real. Sem a variável, é o de sempre.
+const CAMINHO_DB = process.env.NORDZ_DB_PATH
+  ? join(process.env.NORDZ_DB_PATH)
+  : join(pastaBackend, "data", "db.json");
+
+// Versão da semente de produtos. 1 = só a Jaqueta (db sem o campo);
+// 2 = 10 produtos (19 dez 2026). Banco com versão menor recebe os
+// produtos da semente que faltam (por id) uma única vez.
+export const SEED_VERSAO_ATUAL = 2;
 
 // structuredClone: mexer no banco nunca pode mutar a semente
 // (antes banco.produtos ERA o array da semente).
@@ -43,8 +57,12 @@ const bancoInicial = () => ({
   ],
   pedidos: [],
   newsletter: [],
+  seedVersao: SEED_VERSAO_ATUAL,
   // Contas de cliente (senha só como hash scrypt, ver server.js)
   usuarios: [],
+  // "Avise-me" de tamanho esgotado (interessados, ver server.js)
+  interessados: [],
+  proximoInteressadoId: 1,
   // Próximo id de usuário: nunca reutiliza (pedido guarda usuarioId)
   proximoUsuarioId: 1,
   // Próximo id de produto: nunca reutiliza id de produto excluído
@@ -126,12 +144,66 @@ const sanearUsuario = (u) => {
   const email = normalizarEmail(u.email);
   if (!nome || nome.length > 120 || !emailValido(email)) return null;
   if (!hashSenhaValido(u.senhaHash)) return null;
+  // Pergunta de segurança só vale com o hash da resposta junto (e
+  // vice-versa): metade do par é registro quebrado — cai os dois e
+  // a conta recupera pelo código do ADM. Conta antiga sem pergunta
+  // continua válida, só sem recuperação por pergunta.
+  const pergunta = typeof u.perguntaSeguranca === "string"
+    ? u.perguntaSeguranca.trim() : "";
+  const temPergunta = pergunta.length >= 3 && pergunta.length <= 120
+    && hashSenhaValido(u.respostaSegurancaHash);
+  // Código temporário do ADM: só o hash + validade ISO. Expirado
+  // pode ficar (a conferência rejeita), quebrado cai fora.
+  const codigo = ehObjeto(u.codigoRedefinicao)
+    && hashSenhaValido(u.codigoRedefinicao.hash)
+    && dataHoraISOValida(u.codigoRedefinicao.expiraEm)
+    ? { hash: u.codigoRedefinicao.hash, expiraEm: u.codigoRedefinicao.expiraEm.trim() }
+    : null;
+  // Favoritos: ids inteiros sem duplicar, máx. 200. (Existência do
+  // produto é conferida no sanearBanco, depois da migração.)
+  const favoritos = [];
+  for (const id of Array.isArray(u.favoritos) ? u.favoritos : []) {
+    if (!Number.isInteger(id) || id < 1 || favoritos.includes(id)) continue;
+    favoritos.push(id);
+    if (favoritos.length >= MAX_FAVORITOS) break;
+  }
   return {
     id: u.id,
     nome,
     email,
     senhaHash: u.senhaHash,
+    perguntaSeguranca: temPergunta ? pergunta : null,
+    respostaSegurancaHash: temPergunta ? u.respostaSegurancaHash : null,
+    codigoRedefinicao: codigo,
+    favoritos,
+    // Sobe a cada redefinição de senha: token antigo (com a versão
+    // anterior) deixa de valer. Conta antiga = 0.
+    senhaVersao: Number.isInteger(u.senhaVersao) && u.senhaVersao >= 0
+      ? u.senhaVersao : 0,
     criadoEm: dataHoraISOValida(u.criadoEm) ? u.criadoEm.trim() : null,
+  };
+};
+
+// Interessado do "avise-me": registro quebrado cai fora; campo
+// extra não fica. produtoNome é foto do nome na hora do pedido —
+// continua na lista do ADM mesmo se o produto for excluído depois.
+const sanearInteressado = (i) => {
+  if (!ehObjeto(i) || !Number.isInteger(i.id) || i.id < 1) return null;
+  if (!Number.isInteger(i.produtoId) || i.produtoId < 1) return null;
+  const tamanho = typeof i.tamanho === "string" ? i.tamanho.trim() : "";
+  const email = normalizarEmail(i.email);
+  if (!tamanho || tamanho.length > 20 || !emailValido(email)) return null;
+  return {
+    id: i.id,
+    produtoId: i.produtoId,
+    produtoNome: typeof i.produtoNome === "string" && i.produtoNome.trim()
+      ? i.produtoNome.trim().slice(0, 200) : "Produto",
+    tamanho,
+    email,
+    nome: typeof i.nome === "string" && i.nome.trim()
+      ? i.nome.trim().slice(0, 120) : null,
+    usuarioId: Number.isInteger(i.usuarioId) && i.usuarioId >= 1 ? i.usuarioId : null,
+    criadoEm: dataHoraISOValida(i.criadoEm) ? i.criadoEm.trim() : null,
   };
 };
 
@@ -156,8 +228,53 @@ const sanearBanco = (bruto) => {
     newsletter: Array.isArray(bruto.newsletter)
       ? bruto.newsletter.filter((n) => ehObjeto(n) && typeof n.email === "string")
       : [],
+    seedVersao: SEED_VERSAO_ATUAL,
     usuarios: [],
+    interessados: [],
   };
+  // Migração da semente (uma vez): banco de antes desta versão
+  // (sem seedVersao ou com versão menor — ex.: o do Render, só com
+  // a Jaqueta) recebe os produtos da semente que faltam, por id,
+  // sem duplicar os que já estão e sem mexer nos existentes
+  // (preço/estoque editados no ADM ficam). Categorias da semente
+  // que faltarem entram junto. Com seedVersao atual gravado, nada
+  // é inserido: produto que o ADM apagar depois NÃO ressuscita.
+  const versaoBruta = Number.isInteger(bruto.seedVersao) ? bruto.seedVersao : 0;
+  if (versaoBruta < SEED_VERSAO_ATUAL) {
+    const idsExistentes = new Set(banco.produtos.map((p) => p.id));
+    for (const produtoSeed of PRODUTOS_SEED) {
+      if (!idsExistentes.has(produtoSeed.id)) {
+        banco.produtos.push(structuredClone(produtoSeed));
+      }
+    }
+    banco.produtos.sort((a, b) => a.id - b.id);
+    const categoriasExistentes = new Set(banco.categorias.map((c) => c.id));
+    for (const categoriaSeed of CATEGORIAS_SEED) {
+      if (!categoriasExistentes.has(categoriaSeed.id)) {
+        banco.categorias.push(structuredClone(categoriaSeed));
+      }
+    }
+  }
+  // Interessados saneados sem duplicar id nem o mesmo pedido
+  // (e-mail+produto+tamanho; o primeiro fica).
+  if (Array.isArray(bruto.interessados)) {
+    const idsVistos = new Set();
+    const pedidosVistos = new Set();
+    for (const brutoInteressado of bruto.interessados) {
+      const interessado = sanearInteressado(brutoInteressado);
+      if (!interessado || idsVistos.has(interessado.id)) continue;
+      const chave = `${interessado.email}|${interessado.produtoId}|${interessado.tamanho}`;
+      if (pedidosVistos.has(chave)) continue;
+      idsVistos.add(interessado.id);
+      pedidosVistos.add(chave);
+      banco.interessados.push(interessado);
+    }
+  }
+  const maiorInteressadoId = Math.max(0, ...banco.interessados.map((i) => i.id));
+  banco.proximoInteressadoId = Number.isInteger(bruto.proximoInteressadoId)
+    && bruto.proximoInteressadoId > maiorInteressadoId
+    ? bruto.proximoInteressadoId
+    : maiorInteressadoId + 1;
   // Usuários saneados sem duplicar id nem e-mail (o primeiro fica)
   if (Array.isArray(bruto.usuarios)) {
     const idsVistos = new Set();
@@ -169,6 +286,12 @@ const sanearBanco = (bruto) => {
       emailsVistos.add(usuario.email);
       banco.usuarios.push(usuario);
     }
+  }
+  // Favorito de produto que não existe mais (excluído no ADM) sai
+  // da lista — depois da migração, pra peça nova da semente valer.
+  const idsProdutos = new Set(banco.produtos.map((p) => p.id));
+  for (const usuario of banco.usuarios) {
+    usuario.favoritos = usuario.favoritos.filter((id) => idsProdutos.has(id));
   }
   // Contador de id de usuário: respeita o salvo, nunca abaixo do
   // maior id já usado em conta OU pedido (usuarioId antigo).
@@ -206,6 +329,11 @@ export const carregarBanco = () => {
       const bruto = JSON.parse(readFileSync(CAMINHO_DB, "utf8"));
       if (!ehObjeto(bruto)) throw new Error("db.json não é um objeto");
       banco = sanearBanco(bruto);
+      // Migração da semente rodou: grava já com seedVersao atual,
+      // pra ela ser uma vez só mesmo se o servidor cair antes de
+      // qualquer outra escrita (e o ADM poder apagar peça nova
+      // sem ela voltar no próximo restart).
+      if (bruto.seedVersao !== banco.seedVersao) salvarBanco();
       return banco;
     } catch {
       // Não apaga o arquivo ruim: guarda backup pra recuperar na mão

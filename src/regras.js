@@ -717,11 +717,36 @@ export const normalizarProduto = (corpo, existente = {}) => {
 // Validação do cadastro. Devolve { erros, dados } — só use `dados`
 // se erros estiver vazio. A senha NÃO é aparada (espaço faz parte
 // dela); o teto de 128 evita gastar CPU de hash com texto gigante.
+// Pergunta de segurança é obrigatória em conta nova (recuperação
+// de senha): a pergunta fica em texto (é mostrada na recuperação),
+// a resposta NUNCA — só o hash scrypt da resposta normalizada.
 export const SENHA_MINIMA = 6;
 export const SENHA_MAXIMA = 128;
+
+// Resposta de segurança comparável: sem espaços nas pontas, sem
+// maiúsculas, sem acento e com espaços internos colapsados —
+// " São  Paulo ", "sao paulo" e "SÃO PAULO" são a mesma resposta.
+export const normalizarRespostaSeguranca = (v) =>
+  typeof v === "string"
+    ? v.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .trim().toLowerCase().replace(/\s+/g, " ")
+    : "";
+
+// Mesma regra de senha do cadastro, reutilizada na redefinição.
+// Devolve a mensagem de erro ou null se a senha serve.
+export const erroNovaSenha = (senha) => {
+  if (typeof senha !== "string" || senha.length < SENHA_MINIMA) {
+    return `A senha precisa ter pelo menos ${SENHA_MINIMA} caracteres.`;
+  }
+  if (senha.length > SENHA_MAXIMA) {
+    return `A senha pode ter no máximo ${SENHA_MAXIMA} caracteres.`;
+  }
+  return null;
+};
+
 export const validarCadastro = (corpo) => {
   if (!ehObjeto(corpo)) {
-    return { erros: ["Envie nome, e-mail e senha em JSON."], dados: {} };
+    return { erros: ["Envie nome, e-mail, senha e pergunta de segurança em JSON."], dados: {} };
   }
   const erros = [];
   const nome = typeof corpo.nome === "string" ? corpo.nome.trim() : "";
@@ -731,20 +756,54 @@ export const validarCadastro = (corpo) => {
   const email = normalizarEmail(corpo.email);
   if (!emailValido(email)) erros.push("Digite um e-mail válido.");
   const senha = typeof corpo.senha === "string" ? corpo.senha : "";
-  if (senha.length < SENHA_MINIMA) {
-    erros.push(`A senha precisa ter pelo menos ${SENHA_MINIMA} caracteres.`);
-  } else if (senha.length > SENHA_MAXIMA) {
-    erros.push(`A senha pode ter no máximo ${SENHA_MAXIMA} caracteres.`);
+  const erroSenha = erroNovaSenha(senha);
+  if (erroSenha) erros.push(erroSenha);
+  const perguntaSeguranca = typeof corpo.perguntaSeguranca === "string"
+    ? corpo.perguntaSeguranca.trim() : "";
+  if (perguntaSeguranca.length < 3 || perguntaSeguranca.length > 120) {
+    erros.push("Escolha uma pergunta de segurança (de 3 a 120 caracteres).");
   }
-  return { erros, dados: { nome, email, senha } };
+  const respostaSeguranca = normalizarRespostaSeguranca(corpo.respostaSeguranca);
+  if (respostaSeguranca.length < 3 || respostaSeguranca.length > 200) {
+    erros.push("A resposta da pergunta de segurança precisa ter pelo menos 3 caracteres.");
+  }
+  return { erros, dados: { nome, email, senha, perguntaSeguranca, respostaSeguranca } };
 };
 
-// O que pode sair na API: nunca senha pura nem hash.
+// Conta tem recuperação por pergunta? (pergunta + hash da resposta
+// no formato certo). Conta antiga, de antes da pergunta, não tem —
+// pra ela o ADM gera um código temporário de redefinição.
+export const temPerguntaSeguranca = (usuario) =>
+  ehObjeto(usuario)
+  && typeof usuario.perguntaSeguranca === "string"
+  && usuario.perguntaSeguranca.trim().length >= 3
+  && usuario.perguntaSeguranca.trim().length <= 120
+  && hashSenhaValido(usuario.respostaSegurancaHash);
+
+// O que pode sair na API: nunca senha pura nem hash (nem o da
+// resposta de segurança nem o do código de redefinição).
 export const usuarioPublico = (usuario) => ({
   id: usuario.id,
   nome: usuario.nome,
   email: normalizarEmail(usuario.email),
+  temPerguntaSeguranca: temPerguntaSeguranca(usuario),
 });
+
+// Favoritos saneados: só ids inteiros de produtos que existem, sem
+// duplicar (ordem recebida), no máximo 200.
+export const MAX_FAVORITOS = 200;
+export const sanearFavoritos = (lista, produtos) => {
+  const existentes = new Set(
+    (Array.isArray(produtos) ? produtos : []).map((p) => p?.id)
+  );
+  const favoritos = [];
+  for (const id of Array.isArray(lista) ? lista : []) {
+    if (!Number.isInteger(id) || !existentes.has(id) || favoritos.includes(id)) continue;
+    favoritos.push(id);
+    if (favoritos.length >= MAX_FAVORITOS) break;
+  }
+  return favoritos;
+};
 
 // Formato do hash guardado: "scrypt$N$r$p$salt$hash" (salt e hash
 // em base64url). Parâmetros fora da faixa = registro corrompido —

@@ -12,10 +12,15 @@
 //   POST /api/newsletter            salva e-mail { email }
 //
 // Conta do cliente (token Bearer, ver seção Conta abaixo):
-//   POST /api/conta/cadastro        cria conta { nome, email, senha } -> { token, usuario }
+//   POST /api/conta/cadastro        cria conta { nome, email, senha, perguntaSeguranca, respostaSeguranca } -> { token, usuario }
 //   POST /api/conta/login           entra { email, senha } -> { token, usuario }
 //   GET  /api/conta/me              dados da conta logada -> { usuario }
 //   GET  /api/conta/pedidos         pedidos da conta (formato do rastreio)
+//   GET/PUT /api/conta/favoritos    favoritos da conta { produtoIds }
+//   POST /api/conta/recuperar/pergunta  { email } -> { perguntaSeguranca }
+//   POST /api/conta/recuperar       { email, respostaSeguranca, novaSenha } -> { ok }
+//   POST /api/conta/recuperar/codigo    { email, codigo, novaSenha } -> { ok } (código do ADM)
+//   POST /api/produtos/:id/avise-me { tamanho, email?, nome? } (login opcional)
 //
 // Rotas do ADM (header x-admin-key, ver README):
 //   POST   /api/produtos            adicionar roupa nova
@@ -27,6 +32,10 @@
 //   PATCH  /api/cupons/:codigo      ativar/desativar/editar
 //   DELETE /api/cupons/:codigo      excluir cupom
 //   POST   /api/admin/upload        enviar foto (base64) do produto
+//   GET    /api/admin/clientes      clientes (sem hashes)
+//   POST   /api/admin/clientes/:id/codigo-redefinicao  código temporário (30 min)
+//   GET    /api/admin/interessados  lista do "avise-me"
+//   DELETE /api/admin/interessados/:id
 //   GET    /uploads/<arquivo>       fotos enviadas pelo ADM
 //
 // Pagamento é SIMULADO. Banco = arquivo JSON local (data/db.json).
@@ -43,14 +52,18 @@ import {
   contatoConfere,
   ehObjeto,
   emailValido,
+  erroNovaSenha,
   hashSenhaValido,
   montarPedido,
   montarRastreio,
   movimentarEstoque,
   normalizarEmail,
   normalizarProduto,
+  normalizarRespostaSeguranca,
   pedidoPertenceAoUsuario,
+  sanearFavoritos,
   slugCategoria,
+  temPerguntaSeguranca,
   usuarioPublico,
   validarCadastro,
   validarCupom,
@@ -151,6 +164,9 @@ const gerarToken = (usuario) => {
   const payload = {
     sub: usuario.id,
     email: usuario.email,
+    // Versão da senha: redefinir a senha sobe a versão e derruba
+    // os tokens emitidos antes (sessão antiga não continua válida).
+    ver: Number.isInteger(usuario.senhaVersao) ? usuario.senhaVersao : 0,
     exp: Math.floor(Date.now() / 1000) + DURACAO_TOKEN_SEGUNDOS,
   };
   const corpo = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -182,6 +198,11 @@ const usuarioDoToken = (token) => {
       || payload.exp <= Math.floor(Date.now() / 1000)) return null;
   const usuario = banco.usuarios.find((u) => u.id === payload.sub);
   if (!usuario || normalizarEmail(usuario.email) !== normalizarEmail(payload.email)) return null;
+  // Token de antes da redefinição de senha (ver menor) não vale
+  // mais. Token antigo sem `ver` conta como versão 0.
+  const versaoToken = Number.isInteger(payload.ver) ? payload.ver : 0;
+  const versaoAtual = Number.isInteger(usuario.senhaVersao) ? usuario.senhaVersao : 0;
+  if (versaoToken !== versaoAtual) return null;
   return usuario;
 };
 
@@ -205,6 +226,9 @@ app.post("/api/conta/cadastro", async (req, res, next) => {
     const jaExiste = () => banco.usuarios.some((u) => normalizarEmail(u.email) === dados.email);
     if (jaExiste()) return erro(res, 409, "Este e-mail já tem conta. Faça login.");
     const senhaHash = await gerarHashSenha(dados.senha);
+    // Resposta de segurança: só o hash da resposta normalizada
+    // (validarCadastro já normalizou) — texto puro nunca é salvo.
+    const respostaSegurancaHash = await gerarHashSenha(dados.respostaSeguranca);
     // Confere de novo depois do hash (assíncrono): dois cadastros
     // simultâneos com o mesmo e-mail não criam duas contas.
     if (jaExiste()) return erro(res, 409, "Este e-mail já tem conta. Faça login.");
@@ -217,6 +241,11 @@ app.post("/api/conta/cadastro", async (req, res, next) => {
       nome: dados.nome,
       email: dados.email,
       senhaHash,
+      perguntaSeguranca: dados.perguntaSeguranca,
+      respostaSegurancaHash,
+      codigoRedefinicao: null,
+      favoritos: [],
+      senhaVersao: 0,
       criadoEm: new Date().toISOString(),
     };
     banco.usuarios.push(usuario);
@@ -286,6 +315,273 @@ app.get("/api/conta/pedidos", exigirLogin, (req, res) => {
     .reverse()
     .map((pedido) => montarRastreio(pedido));
   res.json({ pedidos });
+});
+
+// ---------- Favoritos da conta ----------
+app.get("/api/conta/favoritos", exigirLogin, (req, res) => {
+  // Só produto que ainda existe (excluído no ADM sai da lista)
+  res.json({ produtoIds: sanearFavoritos(req.usuario.favoritos, banco.produtos) });
+});
+
+app.put("/api/conta/favoritos", exigirLogin, (req, res) => {
+  const corpo = ehObjeto(req.body) ? req.body : {};
+  if (!Array.isArray(corpo.produtoIds)) {
+    return erro(res, 400, "Envie produtoIds como uma lista de ids.");
+  }
+  // Só ids existentes, sem duplicar, máx. 200 (sanearFavoritos)
+  req.usuario.favoritos = sanearFavoritos(corpo.produtoIds, banco.produtos);
+  salvarBanco();
+  return res.json({ produtoIds: [...req.usuario.favoritos] });
+});
+
+// ---------- Recuperação de senha ----------
+// Limitador genérico de tentativas em janela deslizante (memória;
+// restart zera, igual ao limite de login/rastreio).
+const limitadorTentativas = (limite, janelaMs) => {
+  const mapa = new Map(); // chave -> [timestamps]
+  const recentes = (chave, agora) => {
+    const lista = (mapa.get(chave) ?? []).filter((t) => agora - t < janelaMs);
+    if (lista.length) mapa.set(chave, lista);
+    else mapa.delete(chave);
+    return lista;
+  };
+  return {
+    janelaMs,
+    excedido: (chave, agora) => {
+      if (mapa.size > 10000) { // não deixa o mapa crescer sem fim
+        for (const outra of mapa.keys()) recentes(outra, agora);
+      }
+      return recentes(chave, agora).length >= limite;
+    },
+    registrar: (chave, agora) => mapa.set(chave, [...recentes(chave, agora), agora]),
+    limpar: (chave) => mapa.delete(chave),
+  };
+};
+const responder429 = (res, limitador, mensagem) => {
+  res.setHeader("Retry-After", String(Math.ceil(limitador.janelaMs / 1000)));
+  return erro(res, 429, mensagem);
+};
+const buscarUsuarioPorEmail = (email) => (emailValido(email)
+  ? banco.usuarios.find((u) => normalizarEmail(u.email) === email)
+  : undefined);
+
+// Redefine a senha: hash novo, código pendente invalidado e
+// versão da senha sobe (tokens antigos param de valer).
+const redefinirSenha = async (usuario, novaSenha) => {
+  usuario.senhaHash = await gerarHashSenha(novaSenha);
+  usuario.codigoRedefinicao = null;
+  usuario.senhaVersao = (Number.isInteger(usuario.senhaVersao) ? usuario.senhaVersao : 0) + 1;
+  salvarBanco();
+};
+
+// Pergunta de segurança do e-mail. Conta inexistente, sem pergunta
+// (antiga) e e-mail inválido devolvem o MESMO 404 genérico — não
+// dá pra descobrir se o e-mail tem conta. Limite por IP contra
+// varredura de e-mails.
+const limitePergunta = limitadorTentativas(20, 15 * 60 * 1000);
+app.post("/api/conta/recuperar/pergunta", (req, res) => {
+  const ip = req.ip ?? "desconhecido";
+  const agora = Date.now();
+  if (limitePergunta.excedido(ip, agora)) {
+    return responder429(res, limitePergunta,
+      "Muitas tentativas de recuperação. Aguarde alguns minutos e tente de novo.");
+  }
+  limitePergunta.registrar(ip, agora);
+  const corpo = ehObjeto(req.body) ? req.body : {};
+  const usuario = buscarUsuarioPorEmail(normalizarEmail(corpo.email));
+  if (!usuario || !temPerguntaSeguranca(usuario)) {
+    return erro(res, 404, "Não encontramos uma conta com recuperação ativa para esse e-mail.");
+  }
+  return res.json({ perguntaSeguranca: usuario.perguntaSeguranca.trim() });
+});
+
+// Redefinir respondendo a pergunta. Erro genérico (não revela se o
+// e-mail existe), conferência sempre com custo de hash (falso se a
+// conta não tem pergunta) e limite de 5 falhas em 15 min por
+// IP+e-mail. Senha nova inválida é 400 antes de conferir a
+// resposta (mesmo erro pra qualquer e-mail, sem virar oráculo).
+const limiteRecuperar = limitadorTentativas(5, 15 * 60 * 1000);
+app.post("/api/conta/recuperar", async (req, res, next) => {
+  try {
+    const corpo = ehObjeto(req.body) ? req.body : {};
+    const email = normalizarEmail(corpo.email);
+    const erroSenha = erroNovaSenha(corpo.novaSenha);
+    if (erroSenha) return erro(res, 400, erroSenha);
+    const chave = `${req.ip ?? "desconhecido"}|${email.slice(0, 254)}`;
+    const agora = Date.now();
+    if (limiteRecuperar.excedido(chave, agora)) {
+      return responder429(res, limiteRecuperar,
+        "Muitas tentativas de recuperação. Aguarde alguns minutos e tente de novo.");
+    }
+    const usuario = buscarUsuarioPorEmail(email);
+    const resposta = normalizarRespostaSeguranca(corpo.respostaSeguranca);
+    const confereHash = await senhaConfere(
+      resposta.slice(0, 200),
+      usuario && temPerguntaSeguranca(usuario)
+        ? usuario.respostaSegurancaHash : HASH_SENHA_FALSO
+    );
+    const confere = Boolean(usuario) && temPerguntaSeguranca(usuario)
+      && resposta.length >= 3 && resposta.length <= 200 && confereHash;
+    if (!confere) {
+      limiteRecuperar.registrar(chave, agora);
+      return erro(res, 401, "E-mail ou resposta incorretos.");
+    }
+    limiteRecuperar.limpar(chave);
+    await redefinirSenha(usuario, corpo.novaSenha); // invalida código pendente
+    return res.json({ ok: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Redefinir com o código temporário gerado pelo ADM (6 dígitos,
+// 30 min, uso único, guardado só como hash). Erro genérico e o
+// mesmo limite de 5 falhas em 15 min por IP+e-mail.
+const limiteCodigo = limitadorTentativas(5, 15 * 60 * 1000);
+app.post("/api/conta/recuperar/codigo", async (req, res, next) => {
+  try {
+    const corpo = ehObjeto(req.body) ? req.body : {};
+    const email = normalizarEmail(corpo.email);
+    const erroSenha = erroNovaSenha(corpo.novaSenha);
+    if (erroSenha) return erro(res, 400, erroSenha);
+    const chave = `${req.ip ?? "desconhecido"}|${email.slice(0, 254)}`;
+    const agora = Date.now();
+    if (limiteCodigo.excedido(chave, agora)) {
+      return responder429(res, limiteCodigo,
+        "Muitas tentativas de recuperação. Aguarde alguns minutos e tente de novo.");
+    }
+    const codigo = typeof corpo.codigo === "number"
+      ? String(corpo.codigo)
+      : typeof corpo.codigo === "string" ? corpo.codigo.trim() : "";
+    const usuario = buscarUsuarioPorEmail(email);
+    const pendente = usuario && ehObjeto(usuario.codigoRedefinicao)
+      && hashSenhaValido(usuario.codigoRedefinicao.hash)
+      ? usuario.codigoRedefinicao : null;
+    const confereHash = await senhaConfere(
+      codigo.slice(0, 32),
+      pendente ? pendente.hash : HASH_SENHA_FALSO
+    );
+    const expirado = pendente
+      && !(Date.parse(pendente.expiraEm) > agora);
+    const confere = Boolean(usuario) && Boolean(pendente) && !expirado
+      && /^\d{6}$/.test(codigo) && confereHash;
+    if (!confere) {
+      if (usuario && expirado) { // código vencido não fica pendente
+        usuario.codigoRedefinicao = null;
+        salvarBanco();
+      }
+      limiteCodigo.registrar(chave, agora);
+      return erro(res, 401, "E-mail ou código incorretos.");
+    }
+    limiteCodigo.limpar(chave);
+    await redefinirSenha(usuario, corpo.novaSenha); // uso único: apaga o código
+    return res.json({ ok: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// ---------- Clientes (ADM) ----------
+// Lista sem nenhum hash: só o que o ADM precisa pra gerar código
+// de redefinição pra quem perdeu a senha (ex.: conta antiga, sem
+// pergunta de segurança).
+app.get("/api/admin/clientes", exigirAdmin, (_req, res) => {
+  res.json(banco.usuarios.map((u) => ({
+    id: u.id,
+    nome: u.nome,
+    email: normalizarEmail(u.email),
+    temPerguntaSeguranca: temPerguntaSeguranca(u),
+    criadoEm: u.criadoEm ?? null,
+  })));
+});
+
+app.post("/api/admin/clientes/:id/codigo-redefinicao", exigirAdmin, async (req, res, next) => {
+  try {
+    const usuario = banco.usuarios.find((u) => u.id === Number(req.params.id));
+    if (!usuario) return erro(res, 404, "Cliente não encontrado.");
+    const codigo = String(randomInt(0, 1000000)).padStart(6, "0");
+    const expiraEm = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    // Só o hash fica guardado; gerar outro substitui o anterior.
+    usuario.codigoRedefinicao = { hash: await gerarHashSenha(codigo), expiraEm };
+    salvarBanco();
+    return res.json({ codigo, expiraEm });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// ---------- "Avise-me" (interesse em tamanho) ----------
+// Login opcional: com token válido, e-mail/nome vêm da conta (o do
+// corpo é ignorado); sem login, exige e-mail válido. Aceita
+// qualquer tamanho que o produto tem, esgotado ou não.
+const limiteAviseMe = limitadorTentativas(30, 15 * 60 * 1000);
+app.post("/api/produtos/:id/avise-me", (req, res) => {
+  const ip = req.ip ?? "desconhecido";
+  const agora = Date.now();
+  if (limiteAviseMe.excedido(ip, agora)) {
+    return responder429(res, limiteAviseMe,
+      "Muitos pedidos de aviso. Aguarde alguns minutos e tente de novo.");
+  }
+  limiteAviseMe.registrar(ip, agora);
+  const produto = banco.produtos.find((p) => p.id === Number(req.params.id));
+  if (!produto) return erro(res, 404, "Produto não encontrado.");
+  const corpo = ehObjeto(req.body) ? req.body : {};
+  const tamanhoPedido = typeof corpo.tamanho === "string" ? corpo.tamanho.trim() : "";
+  // Tamanho canônico do produto ("m"/" ÚNICO " acham "M"/"Único")
+  const tamanho = (Array.isArray(produto.tamanhos) ? produto.tamanhos : [])
+    .find((t) => t.toLowerCase() === tamanhoPedido.toLowerCase());
+  if (!tamanho) return erro(res, 400, `${produto.nome} não tem o tamanho ${tamanhoPedido || "(vazio)"}.`);
+  const usuario = usuarioAutenticado(req);
+  let email;
+  let nome;
+  if (usuario) {
+    email = normalizarEmail(usuario.email);
+    nome = usuario.nome;
+  } else {
+    email = normalizarEmail(corpo.email);
+    if (!emailValido(email)) return erro(res, 400, "Digite um e-mail válido para avisarmos você.");
+    if (corpo.nome !== undefined && corpo.nome !== null
+        && (typeof corpo.nome !== "string" || corpo.nome.trim().length > 120)) {
+      return erro(res, 400, "Nome precisa ser texto de até 120 caracteres.");
+    }
+    nome = typeof corpo.nome === "string" && corpo.nome.trim() ? corpo.nome.trim() : null;
+  }
+  if (!Array.isArray(banco.interessados)) banco.interessados = [];
+  const jaEstava = banco.interessados.some((i) =>
+    i.produtoId === produto.id && i.tamanho === tamanho
+    && normalizarEmail(i.email) === email);
+  if (jaEstava) return res.json({ ok: true, jaEstava: true });
+  if (!Number.isInteger(banco.proximoInteressadoId)
+      || banco.proximoInteressadoId <= Math.max(0, ...banco.interessados.map((i) => i.id))) {
+    banco.proximoInteressadoId = Math.max(0, ...banco.interessados.map((i) => i.id)) + 1;
+  }
+  banco.interessados.push({
+    id: banco.proximoInteressadoId++,
+    produtoId: produto.id,
+    produtoNome: produto.nome,
+    tamanho,
+    email,
+    nome,
+    usuarioId: usuario ? usuario.id : null,
+    criadoEm: new Date().toISOString(),
+  });
+  salvarBanco();
+  return res.json({ ok: true, jaEstava: false });
+});
+
+app.get("/api/admin/interessados", exigirAdmin, (_req, res) => {
+  const lista = Array.isArray(banco.interessados) ? banco.interessados : [];
+  res.json([...lista].reverse()); // mais recentes primeiro
+});
+
+app.delete("/api/admin/interessados/:id", exigirAdmin, (req, res) => {
+  const lista = Array.isArray(banco.interessados) ? banco.interessados : [];
+  const indice = lista.findIndex((i) => i.id === Number(req.params.id));
+  if (indice < 0) return erro(res, 404, "Interessado não encontrado.");
+  lista.splice(indice, 1);
+  banco.interessados = lista;
+  salvarBanco();
+  return res.json({ ok: true });
 });
 
 // ---------- Saúde ----------
