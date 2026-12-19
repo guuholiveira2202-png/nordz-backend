@@ -24,22 +24,26 @@
 //
 // Pagamento é SIMULADO. Banco = arquivo JSON local (data/db.json).
 // ============================================================
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import express from "express";
 import { PASTA_UPLOADS, carregarBanco, salvarBanco } from "./db.js";
 import {
   STATUS_PEDIDO,
+  ehObjeto,
   emailValido,
   montarPedido,
   movimentarEstoque,
   normalizarProduto,
+  slugCategoria,
   validarCupom,
+  validarDadosCupom,
   validarProduto,
 } from "./regras.js";
 
 const app = express();
+app.disable("x-powered-by");
 const PORTA = Number(process.env.PORT) || 3333;
 // Chave do ADM: troque em produção com a variável ADMIN_KEY.
 // O padrão abaixo é só pra desenvolvimento local (ver README).
@@ -51,6 +55,7 @@ const banco = carregarBanco();
 // CORS liberado pro front local (Live Server, Vite, ADM).
 // Em produção, restrinja para o domínio da sua loja.
 app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-admin-key");
@@ -59,18 +64,25 @@ app.use((req, res, next) => {
 });
 // Limite maior pra aceitar a foto em base64 do ADM (máx. ~3 MB de imagem)
 app.use(express.json({ limit: "5mb" }));
-app.use("/uploads", express.static(PASTA_UPLOADS));
+app.use("/uploads", express.static(PASTA_UPLOADS, {
+  dotfiles: "deny",
+  setHeaders: (res) => res.setHeader("X-Content-Type-Options", "nosniff"),
+}));
 
 const erro = (res, status, mensagem) => res.status(status).json({ erro: mensagem });
 
+// Comparação em tempo constante (não vaza a chave pelo tempo de resposta)
+const hashChave = (valor) => createHash("sha256").update(String(valor ?? "")).digest();
+const HASH_CHAVE_ADMIN = hashChave(CHAVE_ADMIN);
+const ehAdmin = (req) => timingSafeEqual(hashChave(req.get("x-admin-key")), HASH_CHAVE_ADMIN);
+
 // Só o site ADM (com a chave certa) passa daqui
 const exigirAdmin = (req, res, next) => {
-  if (req.get("x-admin-key") !== CHAVE_ADMIN) {
+  if (!ehAdmin(req)) {
     return erro(res, 401, "Chave de ADM inválida ou ausente (header x-admin-key).");
   }
   return next();
 };
-const ehAdmin = (req) => req.get("x-admin-key") === CHAVE_ADMIN;
 
 // ---------- Saúde ----------
 app.get("/api/saude", (_req, res) => {
@@ -86,12 +98,14 @@ app.get("/api/saude", (_req, res) => {
 // ---------- Produtos (público) ----------
 app.get("/api/produtos", (req, res) => {
   const { categoria, busca } = req.query;
-  const termo = String(busca ?? "")
+  // "Jaquetas", " JAQUETAS " e "jaquetas" filtram igual (slug)
+  const slug = typeof categoria === "string" ? slugCategoria(categoria) : "";
+  const termo = (typeof busca === "string" ? busca : "")
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
   const lista = banco.produtos.filter((p) => {
-    if (categoria && p.categoria !== categoria) return false;
+    if (slug && slugCategoria(p.categoria) !== slug) return false;
     if (!termo) return true;
-    const texto = `${p.nome} ${p.categoria} ${p.descricao}`
+    const texto = `${p.nome ?? ""} ${p.categoria ?? ""} ${p.descricao ?? ""}`
       .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
     return texto.includes(termo);
   });
@@ -105,20 +119,28 @@ app.get("/api/produtos/:id", (req, res) => {
 });
 
 // ---------- Produtos (ADM: adicionar/editar/excluir roupa) ----------
-app.post("/api/produtos", exigirAdmin, (req, res) => {
-  const erros = validarProduto(req.body);
-  if (erros.length) return erro(res, 400, erros.join(" "));
-  const proximoId = Math.max(0, ...banco.produtos.map((p) => p.id)) + 1;
-  const produto = { id: proximoId, ...normalizarProduto(req.body) };
-  banco.produtos.push(produto);
-  // Categoria nova criada no ADM entra na lista de categorias
-  if (!banco.categorias.some((c) => c.id === produto.categoria)) {
+// Categoria nova criada/editada no ADM entra na lista de categorias
+const garantirCategoria = (slug) => {
+  if (!banco.categorias.some((c) => c.id === slug)) {
     banco.categorias.push({
-      id: produto.categoria,
-      nome: produto.categoria.charAt(0).toUpperCase() + produto.categoria.slice(1),
+      id: slug,
+      nome: slug.charAt(0).toUpperCase() + slug.slice(1),
       descricao: "Novidades da loja.",
     });
   }
+};
+
+app.post("/api/produtos", exigirAdmin, (req, res) => {
+  const erros = validarProduto(req.body);
+  if (erros.length) return erro(res, 400, erros.join(" "));
+  // Id do contador persistido: nunca reutiliza id de produto excluído
+  // (pedido antigo guarda o id e apontaria pro produto errado).
+  if (!Number.isInteger(banco.proximoProdutoId)) {
+    banco.proximoProdutoId = Math.max(0, ...banco.produtos.map((p) => p.id)) + 1;
+  }
+  const produto = { id: banco.proximoProdutoId++, ...normalizarProduto(req.body) };
+  banco.produtos.push(produto);
+  garantirCategoria(produto.categoria);
   salvarBanco();
   return res.status(201).json(produto);
 });
@@ -126,9 +148,10 @@ app.post("/api/produtos", exigirAdmin, (req, res) => {
 const editarProduto = (req, res) => {
   const produto = banco.produtos.find((p) => p.id === Number(req.params.id));
   if (!produto) return erro(res, 404, "Produto não encontrado.");
-  const erros = validarProduto(req.body, { parcial: true });
+  const erros = validarProduto(req.body, { parcial: true, existente: produto });
   if (erros.length) return erro(res, 400, erros.join(" "));
   Object.assign(produto, normalizarProduto(req.body, produto));
+  garantirCategoria(produto.categoria);
   salvarBanco();
   return res.json(produto);
 };
@@ -154,18 +177,36 @@ const TIPOS_IMAGEM = {
 };
 const TAMANHO_MAX_UPLOAD = 3 * 1024 * 1024; // 3 MB
 
+// Confere a assinatura do arquivo (magic bytes): o tipo declarado
+// sozinho aceitava HTML/script disfarçado de imagem.
+const assinaturaConfere = (tipo, b) => {
+  if (tipo === "image/jpeg") return b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+  if (tipo === "image/png") return b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (tipo === "image/gif") return b.length > 6 && ["GIF87a", "GIF89a"].includes(b.subarray(0, 6).toString("ascii"));
+  if (tipo === "image/webp") return b.length > 12
+    && b.subarray(0, 4).toString("ascii") === "RIFF" && b.subarray(8, 12).toString("ascii") === "WEBP";
+  return false;
+};
+
 app.post("/api/admin/upload", exigirAdmin, (req, res) => {
-  const { tipo, dadosBase64 } = req.body ?? {};
+  const { tipo: tipoBruto, dadosBase64 } = ehObjeto(req.body) ? req.body : {};
+  const tipo = typeof tipoBruto === "string" ? tipoBruto.trim().toLowerCase() : "";
   const extensao = TIPOS_IMAGEM[tipo];
   if (!extensao) {
     return erro(res, 400, "Tipo de imagem não aceito. Use JPG, PNG, WEBP ou GIF.");
   }
-  if (typeof dadosBase64 !== "string" || !dadosBase64) {
-    return erro(res, 400, "Envie a imagem em dadosBase64.");
+  // Base64 estrito (Buffer.from ignora caractere inválido calado)
+  if (typeof dadosBase64 !== "string" || !dadosBase64
+      || dadosBase64.length % 4 !== 0
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(dadosBase64)) {
+    return erro(res, 400, "Envie a imagem em dadosBase64 válido.");
   }
   const buffer = Buffer.from(dadosBase64, "base64");
   if (buffer.length === 0 || buffer.length > TAMANHO_MAX_UPLOAD) {
     return erro(res, 400, "Imagem vazia ou maior que 3 MB.");
+  }
+  if (!assinaturaConfere(tipo, buffer)) {
+    return erro(res, 400, "O arquivo não é uma imagem do tipo informado.");
   }
   const nomeArquivo = `produto-${Date.now()}-${randomBytes(4).toString("hex")}.${extensao}`;
   writeFileSync(join(PASTA_UPLOADS, nomeArquivo), buffer);
@@ -175,8 +216,11 @@ app.post("/api/admin/upload", exigirAdmin, (req, res) => {
 
 // ---------- Cupons ----------
 app.post("/api/cupons/validar", (req, res) => {
-  const subtotal = Number(req.body?.subtotal) || 0;
-  const { cupom, erro: mensagem } = validarCupom(banco, req.body?.codigo, subtotal);
+  const subtotal = ehObjeto(req.body) ? req.body.subtotal : undefined;
+  if (typeof subtotal !== "number" || !Number.isFinite(subtotal) || subtotal < 0) {
+    return erro(res, 400, "Informe o subtotal da compra.");
+  }
+  const { cupom, erro: mensagem } = validarCupom(banco, req.body.codigo, subtotal);
   if (mensagem) return erro(res, 400, mensagem);
   if (!cupom) return erro(res, 400, "Informe o código do cupom.");
   return res.json({
@@ -190,25 +234,12 @@ app.post("/api/cupons/validar", (req, res) => {
 app.get("/api/cupons", exigirAdmin, (_req, res) => res.json(banco.cupons));
 
 app.post("/api/cupons", exigirAdmin, (req, res) => {
-  const codigo = String(req.body?.codigo ?? "").trim().toUpperCase();
-  const descontoPct = Number(req.body?.descontoPct);
-  if (!/^[A-Z0-9_-]{3,30}$/.test(codigo)) {
-    return erro(res, 400, "Código do cupom: 3 a 30 letras/números, sem espaços.");
+  const { erros, dados } = validarDadosCupom(req.body);
+  if (erros.length) return erro(res, 400, erros.join(" "));
+  if (banco.cupons.some((c) => c.codigo === dados.codigo)) {
+    return erro(res, 409, `Já existe um cupom ${dados.codigo}.`);
   }
-  if (!(descontoPct > 0 && descontoPct <= 90)) {
-    return erro(res, 400, "Desconto precisa ser de 1% a 90%.");
-  }
-  if (banco.cupons.some((c) => c.codigo === codigo)) {
-    return erro(res, 409, `Já existe um cupom ${codigo}.`);
-  }
-  const cupom = {
-    codigo,
-    descontoPct,
-    ativo: req.body?.ativo !== false,
-    validade: req.body?.validade || null,
-    minimo: req.body?.minimo ? Number(req.body.minimo) : null,
-    criadoEm: new Date().toISOString(),
-  };
+  const cupom = { ...dados, criadoEm: new Date().toISOString() };
   banco.cupons.push(cupom);
   salvarBanco();
   return res.status(201).json(cupom);
@@ -219,16 +250,10 @@ app.patch("/api/cupons/:codigo", exigirAdmin, (req, res) => {
     (c) => c.codigo === String(req.params.codigo).toUpperCase()
   );
   if (!cupom) return erro(res, 404, "Cupom não encontrado.");
-  if (req.body?.ativo !== undefined) cupom.ativo = Boolean(req.body.ativo);
-  if (req.body?.descontoPct !== undefined) {
-    const pct = Number(req.body.descontoPct);
-    if (!(pct > 0 && pct <= 90)) return erro(res, 400, "Desconto precisa ser de 1% a 90%.");
-    cupom.descontoPct = pct;
-  }
-  if (req.body?.validade !== undefined) cupom.validade = req.body.validade || null;
-  if (req.body?.minimo !== undefined) {
-    cupom.minimo = req.body.minimo ? Number(req.body.minimo) : null;
-  }
+  // Valida tudo ANTES de mexer: campo inválido não muda os outros
+  const { erros, dados } = validarDadosCupom(req.body, { parcial: true });
+  if (erros.length) return erro(res, 400, erros.join(" "));
+  Object.assign(cupom, dados);
   salvarBanco();
   return res.json(cupom);
 });
@@ -249,7 +274,7 @@ app.post("/api/pedidos", (req, res) => {
   if (mensagem) return erro(res, status ?? 400, mensagem);
   // Número único (se repetir, sorteia outro)
   while (banco.pedidos.some((p) => p.numero === pedido.numero)) {
-    pedido.numero = `NORDZ-${Math.floor(100000 + Math.random() * 900000)}`;
+    pedido.numero = `NORDZ-${randomInt(100000, 1000000)}`;
   }
   movimentarEstoque(banco, pedido, -1); // baixa o estoque
   banco.pedidos.push(pedido);
@@ -271,8 +296,8 @@ app.get("/api/pedidos/:numero", (req, res) => {
     numero: pedido.numero,
     status: pedido.status,
     criadoEm: pedido.criadoEm,
-    itens: pedido.itens.map(({ nome, tamanho, quantidade }) => ({ nome, tamanho, quantidade })),
-    pagamento: { tipo: pedido.pagamento.tipo, parcelas: pedido.pagamento.parcelas },
+    itens: (pedido.itens ?? []).map(({ nome, tamanho, quantidade }) => ({ nome, tamanho, quantidade })),
+    pagamento: { tipo: pedido.pagamento?.tipo ?? null, parcelas: pedido.pagamento?.parcelas ?? 1 },
     total: pedido.total,
     prazoEntrega: pedido.prazoEntrega,
   });
@@ -292,7 +317,15 @@ app.patch("/api/pedidos/:numero/status", exigirAdmin, (req, res) => {
   }
   if (novoStatus !== "cancelado" && eraCancelado && !pedido.estoqueBaixado) {
     // Reativar: confere se ainda tem estoque antes de baixar de novo
-    for (const item of pedido.itens) {
+    // (somando linhas repetidas do mesmo produto+tamanho)
+    const necessario = new Map();
+    for (const item of pedido.itens ?? []) {
+      const chave = `${item.id}|${item.tamanho}`;
+      const atual = necessario.get(chave) ?? { ...item, quantidade: 0 };
+      atual.quantidade += item.quantidade;
+      necessario.set(chave, atual);
+    }
+    for (const item of necessario.values()) {
       const produto = banco.produtos.find((p) => p.id === item.id);
       if (!produto || (produto.estoque?.[item.tamanho] ?? 0) < item.quantidade) {
         return erro(res, 409, `Sem estoque pra reativar: ${item.nome} (tam. ${item.tamanho}).`);
@@ -308,7 +341,8 @@ app.patch("/api/pedidos/:numero/status", exigirAdmin, (req, res) => {
 
 // ---------- Newsletter ----------
 app.post("/api/newsletter", (req, res) => {
-  const email = String(req.body?.email ?? "").trim().toLowerCase();
+  const email = ehObjeto(req.body) && typeof req.body.email === "string"
+    ? req.body.email.trim().toLowerCase() : "";
   if (!emailValido(email)) return erro(res, 400, "Digite um e-mail válido.");
   if (!banco.newsletter.some((n) => n.email === email)) {
     banco.newsletter.push({ email, criadoEm: new Date().toISOString() });

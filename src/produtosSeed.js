@@ -1,9 +1,5 @@
-// Semente do backend: as categorias da loja, SEM produtos.
-// O Gustavo pediu pra apagar todos os produtos de exemplo
-// (18 dez 2026): a loja nasce vazia e as roupas entram pelo ADM.
-// Na primeira execução isto é gravado em data/db.json; depois
-// quem manda é o db.json (ADM) — restart/redeploy não ressuscita
-// produto nenhum.
+// Semente do backend: só as categorias — a loja nasce sem
+// produtos e as roupas entram pelo ADM.
 export const CATEGORIAS_SEED = [
   {
     "id": "jaquetas",
@@ -32,5 +28,4 @@ export const CATEGORIAS_SEED = [
   }
 ];
 
-// Nenhum produto de exemplo: cadastre as roupas pelo ADM.
 export const PRODUTOS_SEED = [];

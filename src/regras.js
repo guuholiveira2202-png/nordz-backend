@@ -17,10 +17,33 @@ export const OPCOES_FRETE = [
 ];
 
 export const STATUS_PEDIDO = ["recebido", "pago", "enviado", "entregue", "cancelado"];
+const UFS = ["AC","AL","AP","AM","BA","CE","DF","ES","GO","MA","MT","MS","MG","PA","PB","PR","PE","PI","RJ","RN","RS","RO","RR","SC","SP","SE","TO"];
 
 const arredondar = (valor) => Math.round(valor * 100) / 100;
 export const soDigitos = (texto = "") => String(texto).replace(/\D/g, "");
-export const emailValido = (v = "") => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(v).trim());
+export const emailValido = (v = "") =>
+  typeof v === "string" && v.trim().length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v.trim());
+
+// Objeto "de verdade" (não null, não array) — corpo JSON pode vir qualquer coisa
+export const ehObjeto = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const numeroFinito = (v) => typeof v === "number" && Number.isFinite(v);
+
+// Categoria vira slug: "Roupas Novas"/"Tênis" -> "roupas-novas"/"tenis"
+// (assim o filtro ?categoria= acha a categoria do mesmo jeito que foi criada)
+export const slugCategoria = (v) =>
+  String(v ?? "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+// Data ISO de verdade (AAAA-MM-DD): rejeita "lixo" e "2027-02-30"
+export const dataISOValida = (v) => {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const [ano, mes, dia] = v.split("-").map(Number);
+  const data = new Date(Date.UTC(ano, mes - 1, dia));
+  return data.getUTCFullYear() === ano && data.getUTCMonth() === mes - 1 && data.getUTCDate() === dia;
+};
 
 // Datas: soma dias úteis (pula sábado e domingo)
 export const somarDiasUteis = (dias, base = new Date()) => {
@@ -46,34 +69,120 @@ export const parcelasValidas = (total) => {
 
 // ---------- Cupons ----------
 // Devolve { cupom } se válido, ou { erro } com mensagem amigável.
+// Defensivo com cupom antigo/editado à mão no db.json: validade
+// inválida ou mínimo texto não podem virar "sem validade"/crash.
 export const validarCupom = (banco, codigoBruto, subtotal) => {
   const codigo = String(codigoBruto ?? "").trim().toUpperCase();
   if (!codigo) return { cupom: null };
   const cupom = banco.cupons.find((c) => c.codigo === codigo);
   if (!cupom) return { erro: `Cupom ${codigo} não existe.` };
   if (!cupom.ativo) return { erro: `Cupom ${codigo} está desativado.` };
-  if (cupom.validade && new Date(`${cupom.validade}T23:59:59`) < new Date()) {
-    return { erro: `Cupom ${codigo} venceu em ${formatarData(new Date(`${cupom.validade}T12:00:00`))}.` };
+  if (!(numeroFinito(cupom.descontoPct) && cupom.descontoPct > 0 && cupom.descontoPct <= 90)) {
+    return { erro: `Cupom ${codigo} está com desconto inválido. Fale com a loja.` };
   }
-  if (cupom.minimo && subtotal < cupom.minimo) {
-    return { erro: `Cupom ${codigo} vale em compras a partir de R$ ${cupom.minimo.toFixed(2).replace(".", ",")}.` };
+  if (cupom.validade) {
+    if (!dataISOValida(cupom.validade)) {
+      return { erro: `Cupom ${codigo} está com validade inválida. Fale com a loja.` };
+    }
+    if (new Date(`${cupom.validade}T23:59:59`) < new Date()) {
+      return { erro: `Cupom ${codigo} venceu em ${formatarData(new Date(`${cupom.validade}T12:00:00`))}.` };
+    }
+  }
+  if (cupom.minimo !== null && cupom.minimo !== undefined && cupom.minimo !== "") {
+    const minimo = Number(cupom.minimo);
+    if (!Number.isFinite(minimo) || minimo < 0) {
+      return { erro: `Cupom ${codigo} está com valor mínimo inválido. Fale com a loja.` };
+    }
+    if (minimo > 0 && subtotal < minimo) {
+      return { erro: `Cupom ${codigo} vale em compras a partir de R$ ${minimo.toFixed(2).replace(".", ",")}.` };
+    }
   }
   return { cupom };
+};
+
+// Valida os dados de criar/editar cupom no ADM.
+// Devolve { erros, dados } — só aplique `dados` se erros estiver vazio
+// (editar cupom é atômico: campo inválido não muda os outros).
+export const validarDadosCupom = (corpo, { parcial = false } = {}) => {
+  const erros = [];
+  const dados = {};
+  if (!ehObjeto(corpo)) return { erros: ["Envie os dados do cupom em JSON."], dados };
+  if (!parcial) {
+    const codigo = typeof corpo.codigo === "string" ? corpo.codigo.trim().toUpperCase() : "";
+    if (!/^[A-Z0-9_-]{3,30}$/.test(codigo)) {
+      erros.push("Código do cupom: 3 a 30 letras/números, sem espaços.");
+    } else dados.codigo = codigo;
+  }
+  if (!parcial || corpo.descontoPct !== undefined) {
+    if (!(Number.isInteger(corpo.descontoPct) && corpo.descontoPct >= 1 && corpo.descontoPct <= 90)) {
+      erros.push("Desconto precisa ser um número inteiro de 1% a 90%.");
+    } else dados.descontoPct = corpo.descontoPct;
+  }
+  if (corpo.ativo !== undefined) {
+    if (typeof corpo.ativo !== "boolean") erros.push("Ativo precisa ser true ou false.");
+    else dados.ativo = corpo.ativo;
+  } else if (!parcial) dados.ativo = true;
+  if (corpo.validade !== undefined) {
+    if (corpo.validade === null || corpo.validade === "") dados.validade = null;
+    else if (!dataISOValida(corpo.validade)) erros.push("Validade precisa ser uma data válida (AAAA-MM-DD) ou vazia.");
+    else dados.validade = corpo.validade;
+  } else if (!parcial) dados.validade = null;
+  if (corpo.minimo !== undefined) {
+    if (corpo.minimo === null || corpo.minimo === "" || corpo.minimo === 0) dados.minimo = null;
+    else if (!(numeroFinito(corpo.minimo) && corpo.minimo > 0 && corpo.minimo <= 1_000_000)) {
+      erros.push("Compra mínima precisa ser um valor maior que zero (ou vazia).");
+    } else dados.minimo = arredondar(corpo.minimo);
+  } else if (!parcial) dados.minimo = null;
+  return { erros, dados };
 };
 
 // ---------- Pedido ----------
 // Valida e monta o pedido recalculando tudo a partir do banco.
 // Devolve { pedido } ou { erro, status }.
-export const montarPedido = (banco, corpo = {}) => {
-  const { itens, cupom: codigoCupom, dados = {}, entrega = {}, pagamento = {} } = corpo;
-
-  if (!Array.isArray(itens) || itens.length === 0) {
-    return { erro: "O pedido precisa de pelo menos um item.", status: 400 };
+export const montarPedido = (banco, corpo) => {
+  if (!ehObjeto(corpo)) return { erro: "Envie o pedido em JSON.", status: 400 };
+  const { itens, cupom: codigoCupom } = corpo;
+  const dados = corpo.dados ?? {};
+  const entrega = corpo.entrega ?? {};
+  const pagamento = corpo.pagamento ?? {};
+  if (!ehObjeto(dados) || !ehObjeto(entrega) || !ehObjeto(pagamento)) {
+    return { erro: "Dados, entrega e pagamento precisam ser objetos.", status: 400 };
   }
-  if (!dados.nome?.trim() || !emailValido(dados.email ?? "")) {
+
+  if (!Array.isArray(itens) || itens.length === 0 || itens.length > 100) {
+    return { erro: "O pedido precisa de pelo menos um item (máx. 100 linhas).", status: 400 };
+  }
+  if (typeof dados.nome !== "string" || !dados.nome.trim() || dados.nome.trim().length > 120
+      || !emailValido(dados.email)) {
     return { erro: "Informe nome completo e um e-mail válido.", status: 400 };
   }
-  const opcaoFrete = OPCOES_FRETE.find((o) => o.id === entrega.freteId) ?? OPCOES_FRETE[0];
+  for (const campo of ["telefone", "cpf"]) {
+    const valor = dados[campo];
+    if (valor !== undefined && valor !== null && valor !== ""
+        && (typeof valor !== "string" || valor.length > 30)) {
+      return { erro: `Campo ${campo} inválido.`, status: 400 };
+    }
+  }
+  if (dados.telefone && ![10, 11, 12, 13].includes(soDigitos(dados.telefone).length)) {
+    return { erro: "Telefone inválido: informe com DDD.", status: 400 };
+  }
+  if (dados.cpf && soDigitos(dados.cpf).length !== 11) {
+    return { erro: "CPF inválido: precisa de 11 números.", status: 400 };
+  }
+
+  // Frete: id desconhecido é erro (não cai calado no padrão)
+  const opcaoFrete = entrega.freteId === undefined
+    ? OPCOES_FRETE[0]
+    : OPCOES_FRETE.find((o) => o.id === entrega.freteId);
+  if (!opcaoFrete) return { erro: "Opção de frete inválida.", status: 400 };
+  const camposEntrega = ["cep", "endereco", "numero", "complemento", "bairro", "cidade", "uf"];
+  for (const campo of camposEntrega) {
+    const valor = entrega[campo];
+    if (valor !== undefined && valor !== null
+        && (typeof valor !== "string" || valor.length > 200)) {
+      return { erro: `Campo de entrega ${campo} inválido.`, status: 400 };
+    }
+  }
   if (opcaoFrete.id !== "retirada") {
     const obrigatorios = ["cep", "endereco", "numero", "bairro", "cidade", "uf"];
     if (obrigatorios.some((campo) => !String(entrega[campo] ?? "").trim())) {
@@ -82,30 +191,57 @@ export const montarPedido = (banco, corpo = {}) => {
     if (soDigitos(entrega.cep).length !== 8) {
       return { erro: "CEP inválido: precisa de 8 números.", status: 400 };
     }
+    if (!UFS.includes(String(entrega.uf).trim().toUpperCase())) {
+      return { erro: "UF inválida.", status: 400 };
+    }
   }
   if (!["pix", "cartao", "boleto"].includes(pagamento.tipo)) {
     return { erro: "Forma de pagamento inválida (pix, cartao ou boleto).", status: 400 };
   }
+  for (const campo of ["bandeira", "finalCartao"]) {
+    const valor = pagamento[campo];
+    if (valor !== undefined && valor !== null && typeof valor !== "string") {
+      return { erro: `Campo ${campo} inválido.`, status: 400 };
+    }
+  }
+
+  // Agrupa o mesmo produto+tamanho repetido: sem isso, 2 linhas de
+  // 2 un. furavam o estoque de 2 (cada uma passava sozinha).
+  const agrupados = new Map();
+  for (const item of itens) {
+    if (!ehObjeto(item)) return { erro: "Item do pedido inválido.", status: 400 };
+    if (!Number.isInteger(item.id) || item.id < 1 || typeof item.tamanho !== "string") {
+      return { erro: "Item do pedido inválido (id e tamanho).", status: 400 };
+    }
+    if (!Number.isInteger(item.quantidade) || item.quantidade < 1 || item.quantidade > 50) {
+      return { erro: "Quantidade inválida: de 1 a 50 por item.", status: 400 };
+    }
+    const chave = `${item.id}|${item.tamanho}`;
+    const atual = agrupados.get(chave) ?? { id: item.id, tamanho: item.tamanho, quantidade: 0 };
+    atual.quantidade += item.quantidade;
+    if (atual.quantidade > 50) {
+      return { erro: "Quantidade inválida: de 1 a 50 por item.", status: 400 };
+    }
+    agrupados.set(chave, atual);
+  }
 
   // Itens: confere produto, tamanho, quantidade e ESTOQUE
   const itensDetalhados = [];
-  for (const item of itens) {
-    const produto = banco.produtos.find((p) => p.id === Number(item.id));
+  for (const item of agrupados.values()) {
+    const produto = banco.produtos.find((p) => p.id === item.id);
     if (!produto) return { erro: `Produto ${item.id} não existe.`, status: 400 };
-    const tamanho = String(item.tamanho ?? "");
-    if (!produto.tamanhos.includes(tamanho)) {
-      return { erro: `${produto.nome} não tem o tamanho ${tamanho}.`, status: 400 };
+    if (!Array.isArray(produto.tamanhos) || !produto.tamanhos.includes(item.tamanho)) {
+      return { erro: `${produto.nome} não tem o tamanho ${item.tamanho}.`, status: 400 };
     }
-    const quantidade = Number(item.quantidade);
-    if (!Number.isInteger(quantidade) || quantidade < 1 || quantidade > 50) {
-      return { erro: `Quantidade inválida para ${produto.nome}.`, status: 400 };
+    if (!(numeroFinito(produto.preco) && produto.preco > 0)) {
+      return { erro: `${produto.nome} está indisponível no momento.`, status: 409 };
     }
-    const estoque = produto.estoque?.[tamanho] ?? 0;
-    if (estoque < quantidade) {
+    const estoque = produto.estoque?.[item.tamanho] ?? 0;
+    if (estoque < item.quantidade) {
       return {
         erro: estoque === 0
-          ? `${produto.nome} (tam. ${tamanho}) está esgotado.`
-          : `Só restam ${estoque} un. de ${produto.nome} (tam. ${tamanho}).`,
+          ? `${produto.nome} (tam. ${item.tamanho}) está esgotado.`
+          : `Só restam ${estoque} un. de ${produto.nome} (tam. ${item.tamanho}).`,
         status: 409,
       };
     }
@@ -114,8 +250,8 @@ export const montarPedido = (banco, corpo = {}) => {
       nome: produto.nome,
       categoria: produto.categoria,
       imagem: produto.imagem,
-      tamanho,
-      quantidade,
+      tamanho: item.tamanho,
+      quantidade: item.quantidade,
       precoUnitario: produto.preco,
       produto: { id: produto.id, nome: produto.nome, preco: produto.preco, imagem: produto.imagem, categoria: produto.categoria },
     });
@@ -135,8 +271,8 @@ export const montarPedido = (banco, corpo = {}) => {
 
   let parcelas = 1;
   if (pagamento.tipo === "cartao") {
-    parcelas = Number(pagamento.parcelas ?? 1);
-    if (!parcelasValidas(total).includes(parcelas)) {
+    parcelas = pagamento.parcelas ?? 1;
+    if (!Number.isInteger(parcelas) || !parcelasValidas(total).includes(parcelas)) {
       return {
         erro: `Parcelamento inválido: escolha de 1x a ${parcelasValidas(total).at(-1)}x (parcela mínima de R$ ${PARCELA_MINIMA}).`,
         status: 400,
@@ -154,15 +290,28 @@ export const montarPedido = (banco, corpo = {}) => {
     dados: {
       nome: dados.nome.trim(),
       email: dados.email.trim(),
-      telefone: dados.telefone ?? "",
-      cpf: dados.cpf ?? "",
+      telefone: typeof dados.telefone === "string" ? dados.telefone.trim() : "",
+      cpf: typeof dados.cpf === "string" ? dados.cpf.trim() : "",
     },
-    entrega: { ...entrega, freteId: opcaoFrete.id },
+    // Só os campos conhecidos da entrega (nada de campo extra guardado)
+    entrega: {
+      cep: String(entrega.cep ?? "").trim(),
+      endereco: String(entrega.endereco ?? "").trim(),
+      numero: String(entrega.numero ?? "").trim(),
+      complemento: String(entrega.complemento ?? "").trim(),
+      bairro: String(entrega.bairro ?? "").trim(),
+      cidade: String(entrega.cidade ?? "").trim(),
+      uf: String(entrega.uf ?? "").trim().toUpperCase(),
+      freteId: opcaoFrete.id,
+    },
     pagamento: {
       tipo: pagamento.tipo,
       parcelas,
-      bandeira: pagamento.tipo === "cartao" ? (pagamento.bandeira ?? null) : null,
-      finalCartao: pagamento.tipo === "cartao" ? (pagamento.finalCartao ?? null) : null,
+      bandeira: pagamento.tipo === "cartao" && pagamento.bandeira
+        ? pagamento.bandeira.trim().slice(0, 30) : null,
+      // Nunca guarda número de cartão inteiro: só os últimos 4 dígitos
+      finalCartao: pagamento.tipo === "cartao" && pagamento.finalCartao
+        ? soDigitos(pagamento.finalCartao).slice(-4) || null : null,
     },
     subtotal,
     desconto,
@@ -181,10 +330,10 @@ export const montarPedido = (banco, corpo = {}) => {
 // Baixa/devolve o estoque dos itens de um pedido
 export const movimentarEstoque = (banco, pedido, direcao) => {
   // direcao: -1 baixa (vendeu), +1 devolve (cancelou)
-  for (const item of pedido.itens) {
+  for (const item of pedido.itens ?? []) {
     const produto = banco.produtos.find((p) => p.id === item.id);
     if (!produto) continue;
-    produto.estoque = produto.estoque ?? {};
+    produto.estoque = ehObjeto(produto.estoque) ? produto.estoque : {};
     produto.estoque[item.tamanho] =
       Math.max(0, (produto.estoque[item.tamanho] ?? 0) + direcao * item.quantidade);
   }
@@ -200,37 +349,73 @@ export const codigoBoletoSimulado = (numero) => {
 };
 
 // ---------- Validação de produto (ADM) ----------
-export const validarProduto = (corpo = {}, { parcial = false } = {}) => {
+// parcial=true (editar): campo ausente/null = "não mexe"; mas campo
+// presente precisa ser válido — "" em nome/preço/categoria é erro,
+// não apaga o valor (antes PATCH {preco:""} zerava o preço).
+export const validarProduto = (corpo, { parcial = false, existente = {} } = {}) => {
+  if (!ehObjeto(corpo)) return ["Envie os dados do produto em JSON."];
   const erros = [];
-  const tem = (campo) => corpo[campo] !== undefined && corpo[campo] !== null && corpo[campo] !== "";
+  const tem = (campo) => corpo[campo] !== undefined && corpo[campo] !== null;
+  const precoValido = (v) => numeroFinito(v) && arredondar(v) >= 0.01 && v <= 1_000_000;
+
   if (!parcial || tem("nome")) {
-    if (!String(corpo.nome ?? "").trim()) erros.push("Nome é obrigatório.");
-  }
-  if (!parcial || tem("categoria")) {
-    if (!String(corpo.categoria ?? "").trim()) erros.push("Categoria é obrigatória.");
-  }
-  if (!parcial || tem("preco")) {
-    if (!(Number(corpo.preco) > 0)) erros.push("Preço precisa ser maior que zero.");
-  }
-  if (tem("precoAntigo") && !(Number(corpo.precoAntigo) > 0)) {
-    erros.push("Preço antigo precisa ser maior que zero (ou vazio).");
-  }
-  if (!parcial || tem("tamanhos")) {
-    if (!Array.isArray(corpo.tamanhos) || corpo.tamanhos.length === 0) {
-      erros.push("Informe pelo menos um tamanho.");
+    if (typeof corpo.nome !== "string" || !corpo.nome.trim() || corpo.nome.trim().length > 200) {
+      erros.push("Nome é obrigatório (texto de até 200 caracteres).");
     }
   }
-  if (tem("imagem") && !/^(https?:\/\/|\/uploads\/)/.test(String(corpo.imagem))) {
-    erros.push("Imagem precisa ser uma URL (http/https) ou upload do ADM.");
+  if (!parcial || tem("categoria")) {
+    if (typeof corpo.categoria !== "string" || !slugCategoria(corpo.categoria)
+        || slugCategoria(corpo.categoria).length > 50) {
+      erros.push("Categoria é obrigatória (ex.: jaquetas, moletons).");
+    }
   }
-  if (tem("avaliacao") && (Number(corpo.avaliacao) < 0 || Number(corpo.avaliacao) > 5)) {
-    erros.push("Avaliação vai de 0 a 5.");
+  if (!parcial || tem("preco")) {
+    if (!precoValido(corpo.preco)) erros.push("Preço precisa ser um número a partir de R$ 0,01.");
+  }
+  // Preço antigo tem que ser MAIOR que o preço final (senão o "desconto" é falso)
+  const precoFinal = tem("preco") && numeroFinito(corpo.preco) ? arredondar(corpo.preco) : existente.preco;
+  if (tem("precoAntigo") && corpo.precoAntigo !== "") {
+    if (!precoValido(corpo.precoAntigo)) {
+      erros.push("Preço antigo precisa ser um número a partir de R$ 0,01 (ou vazio).");
+    } else if (numeroFinito(precoFinal) && arredondar(corpo.precoAntigo) <= precoFinal) {
+      erros.push("Preço antigo precisa ser maior que o preço atual (ou vazio).");
+    }
+  } else if (parcial && tem("preco") && numeroFinito(precoFinal)
+             && numeroFinito(existente.precoAntigo) && existente.precoAntigo <= precoFinal) {
+    erros.push("Preço novo ficou maior/igual ao preço antigo: ajuste ou apague o preço antigo.");
+  }
+  if (!parcial || tem("tamanhos")) {
+    const tamanhos = corpo.tamanhos;
+    if (!Array.isArray(tamanhos) || tamanhos.length === 0 || tamanhos.length > 30
+        || tamanhos.some((t) => typeof t !== "string" || !t.trim() || t.trim().length > 20)) {
+      erros.push("Informe de 1 a 30 tamanhos (textos curtos, ex.: P, M, G).");
+    }
+  }
+  if (tem("imagem") && corpo.imagem !== "") {
+    const imagem = corpo.imagem;
+    if (typeof imagem !== "string" || imagem.length > 2048
+        || !/^(https?:\/\/[^\s"'<>]+|\/uploads\/[A-Za-z0-9][A-Za-z0-9._-]*)$/.test(imagem.trim())
+        || imagem.includes("..")) {
+      erros.push("Imagem precisa ser uma URL (http/https) ou upload do ADM.");
+    }
+  }
+  if (tem("descricao") && (typeof corpo.descricao !== "string" || corpo.descricao.length > 2000)) {
+    erros.push("Descrição precisa ser texto de até 2000 caracteres.");
+  }
+  if (tem("avaliacao") && corpo.avaliacao !== "") {
+    if (!numeroFinito(corpo.avaliacao) || corpo.avaliacao < 0 || corpo.avaliacao > 5) {
+      erros.push("Avaliação vai de 0 a 5.");
+    }
+  }
+  if (tem("novo") && typeof corpo.novo !== "boolean") {
+    erros.push("Campo novo precisa ser true ou false.");
   }
   if (corpo.estoque !== undefined) {
-    if (typeof corpo.estoque !== "object" || corpo.estoque === null || Array.isArray(corpo.estoque)) {
+    if (!ehObjeto(corpo.estoque)) {
       erros.push("Estoque precisa ser um objeto { tamanho: quantidade }.");
-    } else if (Object.values(corpo.estoque).some((q) => !Number.isInteger(Number(q)) || Number(q) < 0)) {
-      erros.push("Estoque: quantidades precisam ser números inteiros a partir de 0.");
+    } else if (Object.entries(corpo.estoque).some(
+      ([t, q]) => !t.trim() || t.length > 20 || !Number.isInteger(q) || q < 0 || q > 1_000_000)) {
+      erros.push("Estoque: quantidades precisam ser números inteiros de 0 a 1.000.000.");
     }
   }
   return erros;
@@ -238,28 +423,45 @@ export const validarProduto = (corpo = {}, { parcial = false } = {}) => {
 
 // Normaliza o produto vindo do ADM antes de salvar
 export const normalizarProduto = (corpo, existente = {}) => {
-  const tamanhos = (corpo.tamanhos ?? existente.tamanhos ?? [])
-    .map((t) => String(t).trim()).filter(Boolean);
-  const estoqueBruto = corpo.estoque ?? existente.estoque ?? {};
-  const estoque = Object.fromEntries(
-    tamanhos.map((t) => [t, Math.max(0, Math.trunc(Number(estoqueBruto[t] ?? 0)))])
-  );
+  // Tamanhos sem duplicar ("M", "m", " M " viram um "M" só)
+  const vistos = new Set();
+  const tamanhos = [];
+  for (const t of corpo.tamanhos ?? existente.tamanhos ?? []) {
+    const tamanho = String(t).trim();
+    if (!tamanho || vistos.has(tamanho.toLowerCase())) continue;
+    vistos.add(tamanho.toLowerCase());
+    tamanhos.push(tamanho);
+  }
+  // Estoque: tamanho removido da lista NÃO perde o estoque guardado
+  // (cancelar pedido devolve pra ele; re-adicionar o tamanho recupera).
+  // Valor explícito no corpo sempre ganha; zero fora da lista é descartado
+  // pra não inflar o "tamanhos esgotados" do ADM.
+  const estoque = {};
+  const guardar = (tamanho, qtd) => {
+    if (Number.isInteger(qtd) && qtd >= 0) estoque[tamanho] = qtd;
+  };
+  for (const [t, q] of Object.entries(ehObjeto(existente.estoque) ? existente.estoque : {})) guardar(t, q);
+  for (const [t, q] of Object.entries(ehObjeto(corpo.estoque) ? corpo.estoque : {})) guardar(t, q);
+  for (const t of tamanhos) if (!(t in estoque)) estoque[t] = 0;
+  for (const t of Object.keys(estoque)) {
+    if (!tamanhos.includes(t) && estoque[t] === 0) delete estoque[t];
+  }
   return {
     ...existente,
     nome: String(corpo.nome ?? existente.nome ?? "").trim(),
-    categoria: String(corpo.categoria ?? existente.categoria ?? "").trim().toLowerCase(),
-    preco: Math.round(Number(corpo.preco ?? existente.preco) * 100) / 100,
+    categoria: slugCategoria(corpo.categoria ?? existente.categoria ?? ""),
+    preco: arredondar(Number(corpo.preco ?? existente.preco)),
     precoAntigo: corpo.precoAntigo === null || corpo.precoAntigo === ""
       ? null
       : corpo.precoAntigo !== undefined
-        ? Math.round(Number(corpo.precoAntigo) * 100) / 100
+        ? arredondar(Number(corpo.precoAntigo))
         : (existente.precoAntigo ?? null),
     descricao: String(corpo.descricao ?? existente.descricao ?? "").trim(),
     tamanhos,
     estoque,
     imagem: String(corpo.imagem ?? existente.imagem ?? "").trim(),
-    avaliacao: corpo.avaliacao !== undefined && corpo.avaliacao !== ""
-      ? Math.min(5, Math.max(0, Number(corpo.avaliacao)))
+    avaliacao: numeroFinito(corpo.avaliacao)
+      ? Math.min(5, Math.max(0, corpo.avaliacao))
       : (existente.avaliacao ?? 5),
     avaliacoes: existente.avaliacoes ?? 0,
     novo: corpo.novo !== undefined ? Boolean(corpo.novo) : Boolean(existente.novo),
