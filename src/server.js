@@ -11,6 +11,12 @@
 //   GET  /api/pedidos/:numero       só ADM (sem chave: 404 genérico, não vaza resumo)
 //   POST /api/newsletter            salva e-mail { email }
 //
+// Conta do cliente (token Bearer, ver seção Conta abaixo):
+//   POST /api/conta/cadastro        cria conta { nome, email, senha } -> { token, usuario }
+//   POST /api/conta/login           entra { email, senha } -> { token, usuario }
+//   GET  /api/conta/me              dados da conta logada -> { usuario }
+//   GET  /api/conta/pedidos         pedidos da conta (formato do rastreio)
+//
 // Rotas do ADM (header x-admin-key, ver README):
 //   POST   /api/produtos            adicionar roupa nova
 //   PUT/PATCH /api/produtos/:id     editar produto/estoque
@@ -25,21 +31,28 @@
 //
 // Pagamento é SIMULADO. Banco = arquivo JSON local (data/db.json).
 // ============================================================
-import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, scrypt, timingSafeEqual } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import express from "express";
 import { PASTA_UPLOADS, carregarBanco, salvarBanco } from "./db.js";
 import {
+  SENHA_MAXIMA,
   STATUS_PEDIDO,
   contatoConfere,
   ehObjeto,
   emailValido,
+  hashSenhaValido,
   montarPedido,
   montarRastreio,
   movimentarEstoque,
+  normalizarEmail,
   normalizarProduto,
+  pedidoPertenceAoUsuario,
   slugCategoria,
+  usuarioPublico,
+  validarCadastro,
   validarCupom,
   validarDadosCupom,
   validarProduto,
@@ -65,7 +78,7 @@ app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-admin-key");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-admin-key, Authorization");
   if (req.method === "OPTIONS") return res.sendStatus(204);
   return next();
 });
@@ -90,6 +103,190 @@ const exigirAdmin = (req, res, next) => {
   }
   return next();
 };
+
+// ---------- Conta do cliente (cadastro/login/token) ----------
+// Senha: hash scrypt com salt aleatório por usuário, guardado como
+// "scrypt$N$r$p$salt$hash" — senha pura nunca é salva nem devolvida.
+const scryptAsync = promisify(scrypt);
+const PARAMS_SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const TAMANHO_HASH_SENHA = 64;
+
+const gerarHashSenha = async (senha) => {
+  const salt = randomBytes(16);
+  const derivada = await scryptAsync(senha, salt, TAMANHO_HASH_SENHA, PARAMS_SCRYPT);
+  return [
+    "scrypt", PARAMS_SCRYPT.N, PARAMS_SCRYPT.r, PARAMS_SCRYPT.p,
+    salt.toString("base64url"), derivada.toString("base64url"),
+  ].join("$");
+};
+
+// Hash falso (mesmo custo) pra login de e-mail inexistente gastar o
+// mesmo tempo do login com senha errada — não dá pra descobrir se
+// a conta existe pelo tempo de resposta.
+const HASH_SENHA_FALSO = [
+  "scrypt", PARAMS_SCRYPT.N, PARAMS_SCRYPT.r, PARAMS_SCRYPT.p,
+  Buffer.alloc(16).toString("base64url"),
+  Buffer.alloc(TAMANHO_HASH_SENHA).toString("base64url"),
+].join("$");
+
+const senhaConfere = async (senha, armazenado) => {
+  const alvo = hashSenhaValido(armazenado) ? armazenado : HASH_SENHA_FALSO;
+  const [, n, r, p, saltB64, hashB64] = alvo.split("$");
+  const esperado = Buffer.from(hashB64, "base64url");
+  const derivada = await scryptAsync(senha, Buffer.from(saltB64, "base64url"), esperado.length, {
+    N: Number(n), r: Number(r), p: Number(p), maxmem: 64 * 1024 * 1024,
+  });
+  return derivada.length === esperado.length && timingSafeEqual(derivada, esperado);
+};
+
+// Token de sessão: payload base64url { sub, email, exp } + assinatura
+// HMAC-SHA256, expira em 30 dias. Segredo da variável SESSION_SECRET
+// ou derivado da chave do ADM (troque uma das duas em produção — com
+// a chave padrão de desenvolvimento o token é forjável, igual ao ADM).
+const SEGREDO_SESSAO = process.env.SESSION_SECRET
+  || createHash("sha256").update(`nordz-sessao:${CHAVE_ADMIN}`).digest();
+const DURACAO_TOKEN_SEGUNDOS = 30 * 24 * 60 * 60;
+
+const gerarToken = (usuario) => {
+  const payload = {
+    sub: usuario.id,
+    email: usuario.email,
+    exp: Math.floor(Date.now() / 1000) + DURACAO_TOKEN_SEGUNDOS,
+  };
+  const corpo = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const assinatura = createHmac("sha256", SEGREDO_SESSAO).update(corpo).digest("base64url");
+  return `${corpo}.${assinatura}`;
+};
+
+// Devolve o usuário do token ou null (formato errado, assinatura
+// adulterada, expirado ou conta que não existe mais).
+const usuarioDoToken = (token) => {
+  if (typeof token !== "string" || token.length > 1024) return null;
+  const partes = token.split(".");
+  if (partes.length !== 2) return null;
+  const [corpo, assinatura] = partes;
+  if (!/^[A-Za-z0-9_-]+$/.test(corpo) || !/^[A-Za-z0-9_-]+$/.test(assinatura)) return null;
+  const assinaturaRecebida = Buffer.from(assinatura, "base64url");
+  const assinaturaEsperada = createHmac("sha256", SEGREDO_SESSAO).update(corpo).digest();
+  if (assinaturaRecebida.length !== assinaturaEsperada.length
+      || !timingSafeEqual(assinaturaRecebida, assinaturaEsperada)) return null;
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(corpo, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!ehObjeto(payload) || !Number.isInteger(payload.sub) || payload.sub < 1
+      || typeof payload.email !== "string"
+      || !Number.isInteger(payload.exp)
+      || payload.exp <= Math.floor(Date.now() / 1000)) return null;
+  const usuario = banco.usuarios.find((u) => u.id === payload.sub);
+  if (!usuario || normalizarEmail(usuario.email) !== normalizarEmail(payload.email)) return null;
+  return usuario;
+};
+
+const usuarioAutenticado = (req) => {
+  const cabecalho = req.get("authorization") ?? "";
+  const casamento = /^Bearer[ \t]+([^\s]+)$/i.exec(cabecalho.trim());
+  return casamento ? usuarioDoToken(casamento[1]) : null;
+};
+
+const exigirLogin = (req, res, next) => {
+  const usuario = usuarioAutenticado(req);
+  if (!usuario) return erro(res, 401, "Sessão inválida ou expirada. Faça login de novo.");
+  req.usuario = usuario;
+  return next();
+};
+
+app.post("/api/conta/cadastro", async (req, res, next) => {
+  try {
+    const { erros, dados } = validarCadastro(req.body);
+    if (erros.length) return erro(res, 400, erros.join(" "));
+    const jaExiste = () => banco.usuarios.some((u) => normalizarEmail(u.email) === dados.email);
+    if (jaExiste()) return erro(res, 409, "Este e-mail já tem conta. Faça login.");
+    const senhaHash = await gerarHashSenha(dados.senha);
+    // Confere de novo depois do hash (assíncrono): dois cadastros
+    // simultâneos com o mesmo e-mail não criam duas contas.
+    if (jaExiste()) return erro(res, 409, "Este e-mail já tem conta. Faça login.");
+    if (!Number.isInteger(banco.proximoUsuarioId)
+        || banco.proximoUsuarioId <= Math.max(0, ...banco.usuarios.map((u) => u.id))) {
+      banco.proximoUsuarioId = Math.max(0, ...banco.usuarios.map((u) => u.id)) + 1;
+    }
+    const usuario = {
+      id: banco.proximoUsuarioId++,
+      nome: dados.nome,
+      email: dados.email,
+      senhaHash,
+      criadoEm: new Date().toISOString(),
+    };
+    banco.usuarios.push(usuario);
+    salvarBanco();
+    return res.status(201).json({ token: gerarToken(usuario), usuario: usuarioPublico(usuario) });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Limite anti-força-bruta: 10 logins que FALHARAM em 10 minutos por
+// IP+e-mail -> 429. Acerto limpa o contador daquela combinação.
+const LIMITE_FALHAS_LOGIN = 10;
+const JANELA_LOGIN_MS = 10 * 60 * 1000;
+const falhasLogin = new Map(); // "ip|email" -> [timestamps das falhas]
+const falhasLoginRecentes = (chave, agora) => {
+  const recentes = (falhasLogin.get(chave) ?? []).filter((t) => agora - t < JANELA_LOGIN_MS);
+  if (recentes.length) falhasLogin.set(chave, recentes);
+  else falhasLogin.delete(chave);
+  return recentes;
+};
+
+app.post("/api/conta/login", async (req, res, next) => {
+  try {
+    const corpo = ehObjeto(req.body) ? req.body : {};
+    const email = normalizarEmail(corpo.email);
+    const senha = typeof corpo.senha === "string" ? corpo.senha : "";
+    const chave = `${req.ip ?? "desconhecido"}|${email.slice(0, 254)}`;
+    const agora = Date.now();
+    if (falhasLogin.size > 10000) { // não deixa o mapa crescer sem fim
+      for (const outra of falhasLogin.keys()) falhasLoginRecentes(outra, agora);
+    }
+    if (falhasLoginRecentes(chave, agora).length >= LIMITE_FALHAS_LOGIN) {
+      res.setHeader("Retry-After", String(Math.ceil(JANELA_LOGIN_MS / 1000)));
+      return erro(res, 429, "Muitas tentativas de login. Aguarde alguns minutos e tente de novo.");
+    }
+    const usuario = emailValido(email)
+      ? banco.usuarios.find((u) => normalizarEmail(u.email) === email)
+      : undefined;
+    // Confere sempre (hash falso se a conta não existe) e devolve o
+    // MESMO erro genérico: não revela se o e-mail tem conta.
+    const confere = await senhaConfere(
+      senha.slice(0, SENHA_MAXIMA),
+      usuario ? usuario.senhaHash : HASH_SENHA_FALSO
+    );
+    if (!usuario || !senha || senha.length > SENHA_MAXIMA || !confere) {
+      falhasLogin.set(chave, [...falhasLoginRecentes(chave, agora), agora]);
+      return erro(res, 401, "E-mail ou senha incorretos.");
+    }
+    falhasLogin.delete(chave);
+    return res.json({ token: gerarToken(usuario), usuario: usuarioPublico(usuario) });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.get("/api/conta/me", exigirLogin, (req, res) => {
+  res.json({ usuario: usuarioPublico(req.usuario) });
+});
+
+// Só os pedidos da conta (feitos logado ou antigos com o mesmo
+// e-mail), mais recentes primeiro, no mesmo formato resumido do
+// rastreio — sem dados pessoais nem pedidos de outros clientes.
+app.get("/api/conta/pedidos", exigirLogin, (req, res) => {
+  const pedidos = banco.pedidos
+    .filter((pedido) => pedidoPertenceAoUsuario(pedido, req.usuario))
+    .reverse()
+    .map((pedido) => montarRastreio(pedido));
+  res.json({ pedidos });
+});
 
 // ---------- Saúde ----------
 app.get("/api/saude", (_req, res) => {
@@ -283,6 +480,10 @@ app.post("/api/pedidos", (req, res) => {
   while (banco.pedidos.some((p) => p.numero === pedido.numero)) {
     pedido.numero = `NORDZ-${randomInt(100000, 1000000)}`;
   }
+  // Compra logada fica ligada à conta; token inválido/expirado é
+  // ignorado (não quebra a compra de quem está sem sessão).
+  const usuario = usuarioAutenticado(req);
+  if (usuario) pedido.usuarioId = usuario.id;
   movimentarEstoque(banco, pedido, -1); // baixa o estoque
   banco.pedidos.push(pedido);
   salvarBanco();

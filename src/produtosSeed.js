@@ -46,7 +46,7 @@ export const PRODUTOS_SEED = [
     "descricao": "Puffer preta com enchimento térmico, capuz e bolsos laterais. Peça coringa pro frio.",
     "tamanhos": ["P", "M", "G", "GG"],
     "estoque": { "P": 5, "M": 10, "G": 8, "GG": 4 },
-    "imagem": "https://images.unsplash.com/photo-1551028719-00167b16eac5?auto=format&fit=crop&w=900&q=80",
+    "imagem": "https://images.unsplash.com/photo-1551028719-00167b16eac5?auto=format&fit=crop&w=700&q=75",
     "avaliacao": 5,
     "avaliacoes": 0,
     "novo": true

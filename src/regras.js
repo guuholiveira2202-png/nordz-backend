@@ -33,6 +33,11 @@ export const emailValido = (v = "") =>
 
 // Objeto "de verdade" (não null, não array) — corpo JSON pode vir qualquer coisa
 export const ehObjeto = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// E-mail normalizado pra comparar/guardar: sem espaços, minúsculo
+// (" Ana@Exemplo.COM " e "ana@exemplo.com" são a mesma conta).
+export const normalizarEmail = (v) =>
+  typeof v === "string" ? v.trim().toLowerCase() : "";
 const numeroFinito = (v) => typeof v === "number" && Number.isFinite(v);
 
 // Categoria vira slug: "Roupas Novas"/"Tênis" -> "roupas-novas"/"tenis"
@@ -638,4 +643,68 @@ export const normalizarProduto = (corpo, existente = {}) => {
     avaliacoes: existente.avaliacoes ?? 0,
     novo: corpo.novo !== undefined ? Boolean(corpo.novo) : Boolean(existente.novo),
   };
+};
+
+// ---------- Conta do cliente ----------
+// Validação do cadastro. Devolve { erros, dados } — só use `dados`
+// se erros estiver vazio. A senha NÃO é aparada (espaço faz parte
+// dela); o teto de 128 evita gastar CPU de hash com texto gigante.
+export const SENHA_MINIMA = 6;
+export const SENHA_MAXIMA = 128;
+export const validarCadastro = (corpo) => {
+  if (!ehObjeto(corpo)) {
+    return { erros: ["Envie nome, e-mail e senha em JSON."], dados: {} };
+  }
+  const erros = [];
+  const nome = typeof corpo.nome === "string" ? corpo.nome.trim() : "";
+  if (!nome || nome.length > 120) {
+    erros.push("Informe seu nome (até 120 caracteres).");
+  }
+  const email = normalizarEmail(corpo.email);
+  if (!emailValido(email)) erros.push("Digite um e-mail válido.");
+  const senha = typeof corpo.senha === "string" ? corpo.senha : "";
+  if (senha.length < SENHA_MINIMA) {
+    erros.push(`A senha precisa ter pelo menos ${SENHA_MINIMA} caracteres.`);
+  } else if (senha.length > SENHA_MAXIMA) {
+    erros.push(`A senha pode ter no máximo ${SENHA_MAXIMA} caracteres.`);
+  }
+  return { erros, dados: { nome, email, senha } };
+};
+
+// O que pode sair na API: nunca senha pura nem hash.
+export const usuarioPublico = (usuario) => ({
+  id: usuario.id,
+  nome: usuario.nome,
+  email: normalizarEmail(usuario.email),
+});
+
+// Formato do hash guardado: "scrypt$N$r$p$salt$hash" (salt e hash
+// em base64url). Parâmetros fora da faixa = registro corrompido —
+// rejeita aqui pra um db.json editado à mão não virar DoS no login
+// (N gigante travaria a conferência da senha).
+export const hashSenhaValido = (v) => {
+  if (typeof v !== "string") return false;
+  const partes = v.split("$");
+  if (partes.length !== 6 || partes[0] !== "scrypt") return false;
+  const [n, r, p] = partes.slice(1, 4).map(Number);
+  if (!Number.isInteger(n) || n < 1024 || n > 65536 || (n & (n - 1)) !== 0) return false;
+  if (!Number.isInteger(r) || r < 1 || r > 16) return false;
+  if (!Number.isInteger(p) || p < 1 || p > 8) return false;
+  const [, , , , salt, hash] = partes;
+  if (!/^[A-Za-z0-9_-]+$/.test(salt) || !/^[A-Za-z0-9_-]+$/.test(hash)) return false;
+  const saltBytes = Buffer.from(salt, "base64url").length;
+  const hashBytes = Buffer.from(hash, "base64url").length;
+  return saltBytes >= 8 && saltBytes <= 64 && hashBytes >= 32 && hashBytes <= 128;
+};
+
+// Pedido é do usuário se foi feito logado (usuarioId) OU se é
+// pedido antigo (sem conta) com o mesmo e-mail do cliente — assim
+// compra feita antes do cadastro aparece na conta. E-mail de outro
+// cliente nunca entra.
+export const pedidoPertenceAoUsuario = (pedido, usuario) => {
+  if (!ehObjeto(pedido) || !ehObjeto(usuario)) return false;
+  if (Number.isInteger(pedido.usuarioId) && pedido.usuarioId === usuario.id) return true;
+  const emailConta = normalizarEmail(usuario.email);
+  const emailPedido = normalizarEmail(ehObjeto(pedido.dados) ? pedido.dados.email : "");
+  return emailConta !== "" && emailPedido === emailConta;
 };

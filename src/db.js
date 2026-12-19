@@ -10,7 +10,15 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFil
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CATEGORIAS_SEED, PRODUTOS_SEED } from "./produtosSeed.js";
-import { STATUS_PEDIDO, dataHoraISOValida, ehObjeto, slugCategoria } from "./regras.js";
+import {
+  STATUS_PEDIDO,
+  dataHoraISOValida,
+  ehObjeto,
+  emailValido,
+  hashSenhaValido,
+  normalizarEmail,
+  slugCategoria,
+} from "./regras.js";
 
 const pastaBackend = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const PASTA_UPLOADS = join(pastaBackend, "uploads");
@@ -33,6 +41,10 @@ const bancoInicial = () => ({
   ],
   pedidos: [],
   newsletter: [],
+  // Contas de cliente (senha só como hash scrypt, ver server.js)
+  usuarios: [],
+  // Próximo id de usuário: nunca reutiliza (pedido guarda usuarioId)
+  proximoUsuarioId: 1,
   // Próximo id de produto: nunca reutiliza id de produto excluído
   // (pedido antigo guarda o id; reutilizar apontaria pro produto novo).
   proximoProdutoId: Math.max(0, ...PRODUTOS_SEED.map((p) => p.id)) + 1,
@@ -91,7 +103,28 @@ const sanearPedido = (p) => ({
   pagamento: ehObjeto(p.pagamento) ? p.pagamento : { tipo: null, parcelas: 1 },
   dados: ehObjeto(p.dados) ? p.dados : {},
   entrega: ehObjeto(p.entrega) ? p.entrega : {},
+  // Conta que fez o pedido (null = compra antiga/sem login)
+  usuarioId: Number.isInteger(p.usuarioId) && p.usuarioId >= 1 ? p.usuarioId : null,
 });
+
+// Usuário corrompido/legado não derruba o servidor: sem id, nome,
+// e-mail válido ou hash de senha no formato certo, o registro cai
+// fora. Só os campos conhecidos ficam — campo extra (ex.: uma
+// "senha" pura editada à mão) nunca é mantido nem regravado.
+const sanearUsuario = (u) => {
+  if (!ehObjeto(u) || !Number.isInteger(u.id) || u.id < 1) return null;
+  const nome = typeof u.nome === "string" ? u.nome.trim() : "";
+  const email = normalizarEmail(u.email);
+  if (!nome || nome.length > 120 || !emailValido(email)) return null;
+  if (!hashSenhaValido(u.senhaHash)) return null;
+  return {
+    id: u.id,
+    nome,
+    email,
+    senhaHash: u.senhaHash,
+    criadoEm: dataHoraISOValida(u.criadoEm) ? u.criadoEm.trim() : null,
+  };
+};
 
 const sanearBanco = (bruto) => {
   const inicial = bancoInicial();
@@ -114,7 +147,31 @@ const sanearBanco = (bruto) => {
     newsletter: Array.isArray(bruto.newsletter)
       ? bruto.newsletter.filter((n) => ehObjeto(n) && typeof n.email === "string")
       : [],
+    usuarios: [],
   };
+  // Usuários saneados sem duplicar id nem e-mail (o primeiro fica)
+  if (Array.isArray(bruto.usuarios)) {
+    const idsVistos = new Set();
+    const emailsVistos = new Set();
+    for (const brutoUsuario of bruto.usuarios) {
+      const usuario = sanearUsuario(brutoUsuario);
+      if (!usuario || idsVistos.has(usuario.id) || emailsVistos.has(usuario.email)) continue;
+      idsVistos.add(usuario.id);
+      emailsVistos.add(usuario.email);
+      banco.usuarios.push(usuario);
+    }
+  }
+  // Contador de id de usuário: respeita o salvo, nunca abaixo do
+  // maior id já usado em conta OU pedido (usuarioId antigo).
+  const maiorUsuarioId = Math.max(
+    0,
+    ...banco.usuarios.map((u) => u.id),
+    ...banco.pedidos.map((p) => p.usuarioId ?? 0)
+  );
+  banco.proximoUsuarioId = Number.isInteger(bruto.proximoUsuarioId)
+    && bruto.proximoUsuarioId > maiorUsuarioId
+    ? bruto.proximoUsuarioId
+    : maiorUsuarioId + 1;
   // Contador de id: respeita o salvo, mas nunca abaixo do maior id
   // já usado em produto OU pedido antigo.
   const maiorIdUsado = Math.max(
